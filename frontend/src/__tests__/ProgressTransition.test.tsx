@@ -65,7 +65,7 @@ describe("ProgressScreen polling and Editor transition", () => {
     };
 
     const completedTimeline: Timeline = {
-      schema_version: "1.1.0",
+      schema_version: "1.2.0",
       project: {
         id: "proj_prog_1",
         name: "Progress Demo",

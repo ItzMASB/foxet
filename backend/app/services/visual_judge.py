@@ -1,4 +1,4 @@
-"""Local visual judging (full VLM vs lite metadata/semantic scoring) with graceful degradation."""
+"""Visual judging ('gemini_vision', 'full' OpenCLIP, and fixed 'lite' semantic/tag scoring)."""
 
 from __future__ import annotations
 
@@ -11,10 +11,13 @@ from typing import Optional, Protocol
 from urllib.parse import unquote, urlparse
 
 import httpx
+from pydantic import BaseModel, ConfigDict, Field
 
+from app.config import FOXET_USER_AGENT
 from app.models.timeline import MediaClip, VideoFormat, VisualScoringMode
+from app.services.llm_router import LLMRouterSession, VisionImageInput
 from app.services.pacing import PacedScene
-from app.services.story import SceneVisualPlan
+from app.services.story import GENERIC_VAGUE_WORDS, STOPWORDS, SceneVisualPlan
 
 TARGET_ASPECT_RATIOS: dict[VideoFormat, float] = {
     "16:9": 16.0 / 9.0,
@@ -23,6 +26,10 @@ TARGET_ASPECT_RATIOS: dict[VideoFormat, float] = {
 }
 
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9]+")
+_OFF_THEME_ANIMAL_RE = re.compile(
+    r"\b(?:panda|dog|puppy|cat|kitten|massage|spa|salon|office\s+meeting|lego|cartoon|meme)\b",
+    re.IGNORECASE,
+)
 
 
 class VisualScoringUnavailableError(RuntimeError):
@@ -64,10 +71,10 @@ class OpenClipVlmScorer:
             from PIL import Image  # type: ignore[import-not-found]
         except ImportError as exc:
             raise VisualScoringUnavailableError(
-                "Full visual scoring dependencies (open-clip-torch, torch, pillow) are not installed."
+                "Full visual scoring dependencies (open-clip-torch, torch) are not installed."
             ) from exc
 
-        _ = Image  # verified import
+        _ = Image
         try:
             device = "cuda" if torch.cuda.is_available() else "cpu"
             model, _, preprocess = open_clip.create_model_and_transforms(
@@ -90,7 +97,7 @@ class OpenClipVlmScorer:
 
     def score(self, image_bytes: bytes, text: str) -> float:
         self.ensure_ready()
-        from PIL import Image  # type: ignore[import-not-found]
+        from PIL import Image
 
         assert self._torch is not None
         assert self._model is not None
@@ -109,9 +116,23 @@ class OpenClipVlmScorer:
             text_feat = text_feat / text_feat.norm(dim=-1, keepdim=True)
             cosine = float((image_feat @ text_feat.T).squeeze().item())
 
-        # Map cosine similarity [-1..1] cleanly into [0..1] emphasizing realistic CLIP range [0.15..0.40].
         normalized = (cosine - 0.10) / 0.30
         return round(min(1.0, max(0.0, normalized)), 4)
+
+
+class _VisionBatchCandidateResult(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    index: int
+    visual_score: float = Field(..., ge=0.0, le=1.0)
+    is_relevant: bool = True
+    reject_reason: Optional[str] = None
+
+
+class _VisionBatchResponse(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    candidates: list[_VisionBatchCandidateResult] = Field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -124,11 +145,28 @@ class VisualJudgingResult:
 
 
 def _tokens(text: str) -> list[str]:
-    return [tok for tok in _TOKEN_RE.findall(text.lower()) if len(tok) >= 2]
+    return [
+        tok
+        for tok in _TOKEN_RE.findall(text.lower())
+        if len(tok) >= 2 and tok not in STOPWORDS
+    ]
 
 
 def _bigrams(tokens: list[str]) -> set[tuple[str, str]]:
     return {(tokens[i], tokens[i + 1]) for i in range(len(tokens) - 1)}
+
+
+def _clip_searchable_text(clip: MediaClip) -> str:
+    slug = urlparse(clip.attribution.source_url).path.replace("-", " ").replace("_", " ").replace("/", " ")
+    # Ignore numeric IDs or domain boilerplate words from URLs.
+    filtered_slug_words = [
+        word
+        for word in slug.split()
+        if word.isalpha()
+        and word.lower()
+        not in {"video", "videos", "photo", "photos", "image", "details", "wiki", "file", "item"}
+    ]
+    return f"{clip.title or ''} {' '.join(filtered_slug_words)}".strip()
 
 
 def compute_lite_match_score(
@@ -138,59 +176,98 @@ def compute_lite_match_score(
     spoken_line: str,
     plan: SceneVisualPlan,
     video_format: VideoFormat,
+    story_theme: Optional[str] = None,
 ) -> float:
-    """Compute deterministic metadata + semantic match score in [0.0, 1.0]."""
+    """Compute genuine query + story-theme + metadata relevance score (eliminating flat 0.86 ties)."""
     target_ar = TARGET_ASPECT_RATIOS[video_format]
     clip_ar = clip.width / max(1, clip.height)
     aspect_diff = abs(clip_ar - target_ar) / max(target_ar, 1.0)
     aspect_score = max(0.0, 1.0 - min(aspect_diff, 1.0))
 
     min_dim = min(clip.width, clip.height)
-    resolution_score = min(1.0, max(0.2, min_dim / 720.0))
+    resolution_score = min(1.0, max(0.25, min_dim / 1080.0))
 
     if clip.media_type == "image" or clip.duration_sec is None:
         duration_score = 0.95
     elif clip.duration_sec >= scene_duration:
         duration_score = 0.95 if clip.duration_sec > 60.0 else 1.0
     else:
-        duration_score = max(0.2, clip.duration_sec / max(scene_duration, 0.1))
+        duration_score = max(0.15, clip.duration_sec / max(scene_duration, 0.1))
 
-    query_tokens = _tokens(
-        " ".join(
-            [
-                plan.visual_query,
-                *plan.visual_keywords,
-                plan.entity_focus or "",
-                spoken_line,
-            ]
-        )
-    )
-    clip_tokens = _tokens(clip.title or "")
+    # Separate strong query terms, broad spoken/keyword terms, and global story_theme terms.
+    primary_query_tokens = _tokens(f"{plan.visual_query} {plan.entity_focus or ''}")
+    context_tokens = _tokens(" ".join([*plan.visual_keywords, spoken_line]))
+    theme_tokens = _tokens(story_theme or "")
+    clip_tokens = _tokens(_clip_searchable_text(clip))
 
-    if query_tokens and clip_tokens:
-        query_set = set(query_tokens)
-        clip_set = set(clip_tokens)
-        unigram_overlap = len(query_set & clip_set) / len(query_set)
-        q_bi = _bigrams(query_tokens)
+    clip_set = set(clip_tokens)
+    query_set = set(primary_query_tokens)
+    theme_set = set(theme_tokens)
+    context_set = set(context_tokens)
+
+    # Disambiguate vague words like "giant" / "back" — don't give full query credit if ONLY a vague modifier matched
+    # while concrete topic words and story_theme words are completely missing.
+    concrete_query_set = {tok for tok in query_set if tok not in GENERIC_VAGUE_WORDS}
+    active_query_set = concrete_query_set or query_set
+
+    if clip_set and active_query_set:
+        concrete_hits = len(active_query_set & clip_set) / len(active_query_set)
+        theme_hits = (len(theme_set & clip_set) / len(theme_set)) if theme_set else 0.0
+        context_hits = (len(context_set & clip_set) / len(context_set)) if context_set else 0.0
+
+        q_bi = _bigrams(primary_query_tokens)
         c_bi = _bigrams(clip_tokens)
         bigram_overlap = (len(q_bi & c_bi) / len(q_bi)) if q_bi else 0.0
-        relevance_score = 0.50 + 0.50 * min(1.0, 0.75 * unigram_overlap + 0.25 * bigram_overlap)
+
+        raw_relevance = (
+            0.55 * concrete_hits
+            + 0.20 * theme_hits
+            + 0.15 * context_hits
+            + 0.10 * bigram_overlap
+        )
+
+        # Penalize clips with descriptive off-theme titles that share zero concrete query/theme overlap.
+        if concrete_hits == 0.0 and theme_hits == 0.0:
+            relevance_score = 0.06 + 0.10 * context_hits
+        else:
+            relevance_score = 0.35 + 0.65 * min(1.0, raw_relevance)
+    elif clip_set:
+        relevance_score = 0.18
     else:
-        relevance_score = 0.62
+        relevance_score = 0.15
+
+    # Extra off-theme penalty if clip carries obvious misleading stock words absent from spoken line & theme.
+    clip_text_lower = _clip_searchable_text(clip).lower()
+    expected_text_lower = f"{plan.visual_query} {story_theme or ''} {spoken_line}".lower()
+    if _OFF_THEME_ANIMAL_RE.search(clip_text_lower) and not _OFF_THEME_ANIMAL_RE.search(expected_text_lower):
+        relevance_score = min(relevance_score, 0.05)
 
     base = (
-        0.30 * aspect_score
-        + 0.18 * resolution_score
-        + 0.18 * duration_score
-        + 0.34 * relevance_score
+        0.10 * aspect_score
+        + 0.07 * resolution_score
+        + 0.07 * duration_score
+        + 0.76 * relevance_score
     )
 
     if plan.prefers_real_photo and clip.media_type == "image":
-        base += 0.12
+        base += 0.06
     elif plan.prefers_real_photo and clip.media_type == "video":
         base -= 0.08
 
     return round(min(1.0, max(0.0, base)), 4)
+
+
+def _detect_image_mime(raw_bytes: bytes, url: str) -> str:
+    lowered = url.lower()
+    if raw_bytes.startswith(b"\x89PNG"):
+        return "image/png"
+    if raw_bytes.startswith(b"RIFF") and b"WEBP" in raw_bytes[:16]:
+        return "image/webp"
+    if lowered.endswith(".png"):
+        return "image/png"
+    if lowered.endswith(".webp"):
+        return "image/webp"
+    return "image/jpeg"
 
 
 async def _load_image_bytes(
@@ -208,12 +285,17 @@ async def _load_image_bytes(
     if parsed.scheme not in {"http", "https"}:
         return None
 
+    headers = {"User-Agent": FOXET_USER_AGENT}
     try:
         if http_client is not None:
-            resp = await http_client.get(url)
+            resp = await http_client.get(url, headers=headers, follow_redirects=True)
             resp.raise_for_status()
             return resp.content
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with httpx.AsyncClient(
+            timeout=10.0,
+            follow_redirects=True,
+            headers=headers,
+        ) as client:
             resp = await client.get(url)
             resp.raise_for_status()
             return resp.content
@@ -222,7 +304,7 @@ async def _load_image_bytes(
 
 
 class VisualJudge:
-    """Scores candidate thumbnails/images against scene queries in 'full' or 'lite' mode."""
+    """Scores candidate thumbnails/images via Gemini Vision, local OpenCLIP ('full'), or 'lite'."""
 
     def __init__(
         self,
@@ -241,13 +323,22 @@ class VisualJudge:
         visual_plans: dict[str, SceneVisualPlan],
         pools_by_scene_id: dict[str, list[MediaClip]],
         video_format: VideoFormat,
+        story_theme: Optional[str] = None,
+        router_session: Optional[LLMRouterSession] = None,
     ) -> VisualJudgingResult:
-        """Score every candidate clip; degrades gracefully from full to lite if weights unavailable."""
+        """Score every candidate clip; degrades gracefully across gemini_vision -> full -> lite."""
         warnings: list[str] = []
         effective_mode: VisualScoringMode = mode
         active_scorer: Optional[VlmScorer] = None
 
-        if mode == "full":
+        if effective_mode == "gemini_vision":
+            if router_session is None or not router_session.has_usable_vision_slots():
+                warnings.append(
+                    "AI multimodal verification unavailable (no vision-capable slot ready); falling back to local scoring."
+                )
+                effective_mode = "full" if self._vlm_scorer is not None else "lite"
+
+        if effective_mode == "full":
             scorer = self._vlm_scorer or OpenClipVlmScorer()
             try:
                 await asyncio.to_thread(scorer.ensure_ready)
@@ -262,21 +353,100 @@ class VisualJudge:
         for scene in scenes:
             plan = visual_plans[scene.id]
             candidates = pools_by_scene_id.get(scene.id, [])
-            scored_list: list[MediaClip] = []
-
-            for clip in candidates:
-                lite_score = compute_lite_match_score(
+            lite_scored: list[tuple[MediaClip, float]] = [
+                (
                     clip,
-                    scene_duration=scene.duration_sec,
-                    spoken_line=scene.spoken_line,
-                    plan=plan,
-                    video_format=video_format,
+                    compute_lite_match_score(
+                        clip,
+                        scene_duration=scene.duration_sec,
+                        spoken_line=scene.spoken_line,
+                        plan=plan,
+                        video_format=video_format,
+                        story_theme=story_theme,
+                    ),
                 )
+                for clip in candidates
+            ]
+            # Sort descending by lite score so vision verification inspects top candidates first.
+            lite_scored.sort(key=lambda pair: (pair[1], pair[0].id), reverse=True)
 
+            vision_results: dict[str, _VisionBatchCandidateResult] = {}
+            if effective_mode == "gemini_vision" and router_session is not None and lite_scored:
+                vision_batch = lite_scored[:5]
+                images: list[VisionImageInput] = []
+                batch_clips: list[MediaClip] = []
+                descriptions: list[str] = []
+
+                for idx, (clip, _lscore) in enumerate(vision_batch, start=1):
+                    thumb_url = (
+                        clip.thumbnail_url
+                        or clip.preview_url
+                        or clip.image_url
+                        or ""
+                    )
+                    raw_bytes = await _load_image_bytes(thumb_url, self._http_client)
+                    if not raw_bytes:
+                        continue
+                    images.append(
+                        VisionImageInput(
+                            data=raw_bytes,
+                            mime_type=_detect_image_mime(raw_bytes, thumb_url),
+                        )
+                    )
+                    batch_clips.append(clip)
+                    descriptions.append(
+                        f"Candidate {len(batch_clips)}: title={clip.title!r}, provider={clip.provider}, media_type={clip.media_type}"
+                    )
+
+                if images:
+                    vision_prompt = (
+                        "Evaluate how well each attached candidate thumbnail visually fits this video scene.\n"
+                        f"Story theme: {story_theme or 'general documentary'}\n"
+                        f"Spoken line: {scene.spoken_line}\n"
+                        f"Target visual query: {plan.entity_focus or plan.visual_query}\n\n"
+                        "Candidates attached in order (1-indexed):\n"
+                        + "\n".join(descriptions)
+                        + "\n\nReject and mark is_relevant=false (visual_score <= 0.15) if any thumbnail shows: "
+                        "AI-generated artifacts/CGI illustrations, obvious stock watermarks, blurry footage, toys/LEGOs/cartoons, "
+                        "indoor office conferences when nature/history/space is needed, or off-theme literal homographs "
+                        "(e.g. a panda bear for 'giant planets', or a human back for 'back in time').\n"
+                        "Return JSON: {\"candidates\": [{\"index\": 1, \"visual_score\": 0.0-1.0, \"is_relevant\": true/false, \"reject_reason\": null or string}]}"
+                    )
+                    try:
+                        parsed, _sid, _prov, _mod = await router_session.generate_vision_json(
+                            prompt=vision_prompt,
+                            images=images,
+                            response_model=_VisionBatchResponse,
+                            system_instruction=(
+                                "You are a strict B-roll quality editor. Respond only with valid JSON matching _VisionBatchResponse."
+                            ),
+                        )
+                        for res in parsed.candidates:
+                            if 1 <= res.index <= len(batch_clips):
+                                vision_results[batch_clips[res.index - 1].id] = res
+                    except Exception as exc:
+                        warnings.append(
+                            f"Vision verification fell back to lite scoring for {scene.id} ({exc})."
+                        )
+                        if router_session is not None and not router_session.has_usable_vision_slots():
+                            effective_mode = "lite"
+
+            scored_list: list[MediaClip] = []
+            for clip, lite_score in lite_scored:
                 visual_score: Optional[float] = None
                 final_score = lite_score
 
-                if effective_mode == "full" and active_scorer is not None:
+                if clip.id in vision_results:
+                    vres = vision_results[clip.id]
+                    visual_score = round(min(1.0, max(0.0, float(vres.visual_score))), 4)
+                    if not vres.is_relevant:
+                        final_score = round(min(0.25, visual_score), 4)
+                    else:
+                        final_score = round(
+                            min(1.0, max(0.0, 0.72 * visual_score + 0.28 * lite_score)),
+                            4,
+                        )
+                elif effective_mode == "full" and active_scorer is not None:
                     thumb_url = (
                         clip.thumbnail_url
                         or clip.preview_url
@@ -286,7 +456,7 @@ class VisualJudge:
                     image_bytes = await _load_image_bytes(thumb_url, self._http_client)
                     if image_bytes:
                         prompt_text = (
-                            f"{plan.entity_focus or plan.visual_query}. {scene.spoken_line}".strip()
+                            f"{plan.entity_focus or plan.visual_query}. {story_theme or ''}. {scene.spoken_line}".strip()
                         )
                         try:
                             raw_vlm = await asyncio.to_thread(
@@ -304,7 +474,6 @@ class VisualJudge:
                                 f"VLM frame scoring failed for {clip.id}: {exc}; used lite score."
                             )
 
-                scored_pools[scene.id] = scored_list
                 scored_list.append(
                     clip.model_copy(
                         update={
@@ -319,6 +488,9 @@ class VisualJudge:
                 key=lambda c: (c.match_score, c.id),
                 reverse=True,
             )
+
+        if router_session is not None:
+            warnings.extend(router_session.warnings)
 
         return VisualJudgingResult(
             pools_by_scene_id=scored_pools,

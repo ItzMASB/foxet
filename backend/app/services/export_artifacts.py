@@ -5,9 +5,9 @@ from __future__ import annotations
 import xml.etree.ElementTree as ET
 from fractions import Fraction
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Optional
 
-from app.models.timeline import Timeline
+from app.models.timeline import MediaClip, Timeline
 
 
 def _format_srt_timestamp(seconds: float) -> str:
@@ -100,11 +100,12 @@ def write_timeline_fcpxml(
 
     audio_asset_id = "r_audio"
     audio_dur = _fcpxml_time(timeline.project.audio.duration_sec, fps)
+    audio_display_name = Path(audio_filename).name
     audio_asset = ET.SubElement(
         resources,
         "asset",
         id=audio_asset_id,
-        name=audio_filename,
+        name=audio_display_name,
         start="0s",
         duration=audio_dur,
         hasAudio="1",
@@ -118,11 +119,12 @@ def write_timeline_fcpxml(
         rid = f"r{idx}"
         clip_asset_ids.append(rid)
         dur_str = _fcpxml_time(scene.duration_sec, fps)
+        clip_display_name = Path(clip_name).name
         asset_el = ET.SubElement(
             resources,
             "asset",
             id=rid,
-            name=clip_name,
+            name=clip_display_name,
             start="0s",
             duration=dur_str,
             hasVideo="1",
@@ -152,12 +154,13 @@ def write_timeline_fcpxml(
         zip(timeline.scenes, clip_filenames, clip_asset_ids)
     ):
         dur_str = _fcpxml_time(scene.duration_sec, fps)
+        clip_display_name = Path(clip_name).name
         clip_el = ET.SubElement(
             spine,
             "asset-clip",
             ref=rid,
             offset=_fcpxml_time(offset_sec, fps),
-            name=clip_name,
+            name=clip_display_name,
             start="0s",
             duration=dur_str,
             format=fmt_id,
@@ -169,7 +172,7 @@ def write_timeline_fcpxml(
                 ref=audio_asset_id,
                 lane="-1",
                 offset="0s",
-                name=audio_filename,
+                name=audio_display_name,
                 start="0s",
                 duration=audio_dur,
                 role="dialogue",
@@ -188,6 +191,8 @@ def write_credits_txt(
     clip_filenames: list[str],
     filler_scene_ids: Iterable[str],
     output_path: Path,
+    *,
+    used_clips_by_scene_id: Optional[dict[str, Optional[MediaClip]]] = None,
 ) -> Path:
     """Write CREDITS.txt listing creator, source URL, and license for every used clip."""
     filler_set = set(filler_scene_ids)
@@ -198,22 +203,43 @@ def write_credits_txt(
         "",
     ]
 
+    coverr_used = False
     for scene, clip_name in zip(timeline.scenes, clip_filenames):
         header = (
             f"[{clip_name}] {scene.id} "
             f"({scene.start_sec:.2f}s - {scene.end_sec:.2f}s)"
         )
         lines.append(header)
-        if scene.id in filler_set or scene.selected_clip is None or scene.source_attribution is None:
+        resolved_clip = (
+            used_clips_by_scene_id.get(scene.id, scene.selected_clip)
+            if used_clips_by_scene_id is not None
+            else scene.selected_clip
+        )
+        resolved_attr = (
+            resolved_clip.attribution
+            if resolved_clip is not None
+            else scene.source_attribution
+        )
+        if scene.id in filler_set or resolved_clip is None or resolved_attr is None:
             lines.append("  Media: Black filler fallback (no external clip used)")
         else:
-            attr = scene.source_attribution
-            lines.append(f"  Media ID: {scene.selected_clip.id} ({scene.selected_clip.media_type})")
-            lines.append(f"  Creator:  {attr.creator_name}")
-            lines.append(f"  Provider: {attr.provider}")
-            lines.append(f"  License:  {attr.license}")
-            lines.append(f"  Source:   {attr.source_url}")
+            if resolved_clip.provider == "coverr":
+                coverr_used = True
+            lines.append(f"  Media ID: {resolved_clip.id} ({resolved_clip.media_type})")
+            lines.append(f"  Creator:  {resolved_attr.creator_name}")
+            lines.append(f"  Provider: {resolved_attr.provider}")
+            lines.append(f"  License:  {resolved_attr.license}")
+            lines.append(f"  Source:   {resolved_attr.source_url}")
         lines.append("")
+
+    if coverr_used:
+        lines.extend(
+            [
+                "-" * 72,
+                "Videos by Coverr (coverr.co)",
+                "",
+            ]
+        )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text("\n".join(lines), encoding="utf-8")

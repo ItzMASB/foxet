@@ -73,9 +73,14 @@ class DiagnosticsSettingsSummary(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    pexels_configured: bool
+    coverr_configured: bool
     pixabay_configured: bool
+    smithsonian_configured: bool
+    europeana_configured: bool
     gemini_configured: bool
+    ai_providers_configured: int
+    enable_real_photos: bool
+    ai_clip_verification: bool
     gemini_model: str
     visual_scoring_mode: VisualScoringMode
 

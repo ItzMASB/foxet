@@ -19,6 +19,7 @@ _DENY_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bunknown\b", re.IGNORECASE),
     re.compile(r"\bsampling\b", re.IGNORECASE),
     re.compile(r"/licenses/by-n[cd]/", re.IGNORECASE),
+    re.compile(r"rightsstatements\.org/vocab/(?:inc|noc-nc|cne|und)", re.IGNORECASE),
 )
 
 _CC_BY_SA_RE = re.compile(
@@ -65,6 +66,8 @@ def normalize_commercial_license(
             return None
 
     lowered = combined.lower()
+    if "coverr" in lowered:
+        return "Coverr License"
     if "pexels" in lowered:
         return "Pexels License"
     if "pixabay" in lowered:

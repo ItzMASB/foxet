@@ -172,34 +172,28 @@ async def test_priority_assignment_gives_hook_scenes_first_pick_and_no_repeats()
         return httpx.Response(
             200,
             json={
-                "videos": [
+                "hits": [
                     {
-                        "id": 9001,
+                        "id": "9001",
+                        "title": "city skyline aerial view",
                         "duration": 10,
-                        "url": "https://www.pexels.com/video/city-skyline-9001/",
-                        "user": {"name": "TopCreator"},
-                        "video_files": [
-                            {
-                                "file_type": "video/mp4",
-                                "width": 1920,
-                                "height": 1080,
-                                "link": "https://videos.pexels.com/9001.mp4",
-                            }
-                        ],
+                        "max_width": 1920,
+                        "max_height": 1080,
+                        "is_premium": False,
+                        "is_ai_generated": False,
+                        "url": "https://coverr.co/videos/city-skyline-9001",
+                        "urls": {"mp4": "https://cdn.coverr.co/9001.mp4"},
                     },
                     {
-                        "id": 9002,
+                        "id": "9002",
+                        "title": "urban building street skyline",
                         "duration": 10,
-                        "url": "https://www.pexels.com/video/urban-building-9002/",
-                        "user": {"name": "SecondCreator"},
-                        "video_files": [
-                            {
-                                "file_type": "video/mp4",
-                                "width": 640,
-                                "height": 360,
-                                "link": "https://videos.pexels.com/9002.mp4",
-                            }
-                        ],
+                        "max_width": 1280,
+                        "max_height": 720,
+                        "is_premium": False,
+                        "is_ai_generated": False,
+                        "url": "https://coverr.co/videos/urban-building-9002",
+                        "urls": {"mp4": "https://cdn.coverr.co/9002.mp4"},
                     },
                 ]
             },
@@ -212,13 +206,13 @@ async def test_priority_assignment_gives_hook_scenes_first_pick_and_no_repeats()
             scenes,
             plans,
             GenerationSettings(format="16:9"),
-            StoredSettings(pexels_api_key="px_test"),
+            StoredSettings(coverr_api_key="cv_test"),
         )
 
     hook_clip = result.matches_by_scene_id["scene_002"].selected_clip
     other_clip = result.matches_by_scene_id["scene_001"].selected_clip
     assert hook_clip is not None and other_clip is not None
     # Hook scene claims the highest-scoring 1080p clip first; non-hook gets the next distinct clip.
-    assert hook_clip.id == "pexels:9001"
-    assert other_clip.id == "pexels:9002"
+    assert hook_clip.id == "coverr:9001"
+    assert other_clip.id == "coverr:9002"
     assert hook_clip.id != other_clip.id

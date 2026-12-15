@@ -192,24 +192,25 @@ async def test_story_and_search_prioritize_real_photos_for_entity_scenes(
                 },
             )
 
-        if request.url.host == "api.pexels.com":
+        if request.url.host == "api.coverr.co":
             return httpx.Response(
                 200,
                 json={
-                    "videos": [
+                    "hits": [
                         {
-                            "id": vid,
+                            "id": f"cv_{vid}",
+                            "title": "morning commuters office towers street",
                             "duration": 10,
-                            "url": f"https://www.pexels.com/video/commuters-office-{vid}/",
-                            "user": {"name": f"Pex{vid}"},
-                            "video_files": [
-                                {
-                                    "file_type": "video/mp4",
-                                    "width": 1920,
-                                    "height": 1080,
-                                    "link": f"https://videos.pexels.com/{vid}.mp4",
-                                }
-                            ],
+                            "max_width": 1920,
+                            "max_height": 1080,
+                            "is_premium": False,
+                            "is_ai_generated": False,
+                            "url": f"https://coverr.co/videos/commuters-office-{vid}",
+                            "poster": f"https://cdn.coverr.co/{vid}.jpg",
+                            "urls": {
+                                "mp4": f"https://cdn.coverr.co/{vid}.mp4",
+                                "mp4_download": f"https://cdn.coverr.co/{vid}_dl.mp4",
+                            },
                         }
                         for vid in (81, 82, 83, 84)
                     ]
@@ -225,10 +226,10 @@ async def test_story_and_search_prioritize_real_photos_for_entity_scenes(
             scenes,
             story_result.plans_by_scene_id,
             GenerationSettings(format="16:9", pace="balanced", hook="punchy_30s"),
-            StoredSettings(pexels_api_key="px_test"),
+            StoredSettings(coverr_api_key="cv_test"),
         )
 
-    assert {"en.wikipedia.org", "commons.wikimedia.org", "images-api.nasa.gov", "api.openverse.org", "api.pexels.com"} <= seen_hosts
+    assert {"en.wikipedia.org", "commons.wikimedia.org", "images-api.nasa.gov", "api.openverse.org", "api.coverr.co"} <= seen_hosts
     # Scene 001 flagged prefers_real_photo=True gets a real commercial-safe photo.
     m1 = result.matches_by_scene_id["scene_001"]
     assert m1.selected_clip is not None
@@ -240,4 +241,4 @@ async def test_story_and_search_prioritize_real_photos_for_entity_scenes(
     m2 = result.matches_by_scene_id["scene_002"]
     assert m2.selected_clip is not None
     assert m2.selected_clip.media_type == "video"
-    assert m2.selected_clip.provider == "pexels"
+    assert m2.selected_clip.provider == "coverr"

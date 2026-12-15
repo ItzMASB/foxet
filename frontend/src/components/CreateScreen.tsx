@@ -116,7 +116,7 @@ export function CreateScreen({
     (!ffmpegHealth.available || ffmpegHealth.safe_single_thread);
 
   const configuredProviders = [
-    settingsSummary?.keys.pexels.configured ? "Pexels" : null,
+    settingsSummary?.keys.coverr.configured ? "Coverr" : null,
     settingsSummary?.keys.pixabay.configured ? "Pixabay" : null,
     settingsSummary?.keys.gemini.configured ? "Gemini" : null,
   ].filter(Boolean);

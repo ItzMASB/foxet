@@ -1,4 +1,4 @@
-"""FFmpeg smart video/image cutting, Ken Burns photo animation, and FFprobe validation."""
+"""FFmpeg smart video/image cutting, Pillow RGB preprocessing, smooth Ken Burns zoom, and FFprobe validation."""
 
 from __future__ import annotations
 
@@ -11,9 +11,12 @@ from typing import Callable, Optional
 from urllib.parse import unquote, urlparse
 
 import httpx
+from PIL import Image, ImageOps
 
+from app.config import FOXET_USER_AGENT, MIN_HD_RESOLUTION_BY_FORMAT
 from app.models.exports import ResolutionPreset
 from app.models.timeline import MediaClip, Scene, VideoFormat
+from app.services.coverr_provider import fetch_coverr_fresh_download_url
 from app.services.ffmpeg_probe import (
     EncoderSession,
     build_subprocess_kwargs,
@@ -38,6 +41,12 @@ RESOLUTION_TABLE: dict[VideoFormat, dict[ResolutionPreset, tuple[int, int]]] = {
     },
 }
 
+KEN_BURNS_UPSCALE_DIMENSIONS: dict[VideoFormat, tuple[int, int]] = {
+    "16:9": (5120, 2880),
+    "9:16": (2880, 5120),
+    "1:1": (3840, 3840),
+}
+
 
 class ExportCancelledError(asyncio.CancelledError):
     """Raised when an active export is cancelled mid-render."""
@@ -53,6 +62,7 @@ class ClipRenderOutcome:
     real_clip_rendered: bool
     encoder_used: str
     warnings: list[str]
+    used_clip: Optional[MediaClip] = None
 
 
 def target_dimensions(video_format: VideoFormat, preset: ResolutionPreset) -> tuple[int, int]:
@@ -73,13 +83,58 @@ def choose_trim_start_sec(clip: MediaClip, scene_duration_sec: float) -> float:
     return 0.0
 
 
+def preprocess_image_to_rgb_png(
+    raw_image_path: Path,
+    output_png_path: Path,
+    *,
+    target_width: int,
+    target_height: int,
+) -> tuple[Path, int, int]:
+    """Decode RGBA/WebP/CMYK/odd-dim images via Pillow into an exact-aspect RGB PNG."""
+    output_png_path.parent.mkdir(parents=True, exist_ok=True)
+    with Image.open(raw_image_path) as opened:
+        img = ImageOps.exif_transpose(opened)
+        orig_w, orig_h = img.size
+
+        if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+            rgba = img.convert("RGBA")
+            background = Image.new("RGB", rgba.size, (0, 0, 0))
+            background.paste(rgba, mask=rgba.split()[-1])
+            rgb = background
+        else:
+            rgb = img.convert("RGB")
+
+        src_w, src_h = rgb.size
+        target_ar = target_width / max(1, target_height)
+        src_ar = src_w / max(1, src_h)
+
+        if src_ar > target_ar:
+            crop_h = src_h
+            crop_w = max(2, int(round(crop_h * target_ar)))
+        elif src_ar < target_ar:
+            crop_w = src_w
+            crop_h = max(2, int(round(crop_w / target_ar)))
+        else:
+            crop_w, crop_h = src_w, src_h
+
+        crop_w = min(src_w, crop_w if crop_w % 2 == 0 else max(2, crop_w - 1))
+        crop_h = min(src_h, crop_h if crop_h % 2 == 0 else max(2, crop_h - 1))
+
+        left = max(0, (src_w - crop_w) // 2)
+        top = max(0, (src_h - crop_h) // 2)
+        cropped = rgb.crop((left, top, left + crop_w, top + crop_h))
+        cropped.save(output_png_path, format="PNG")
+
+    return output_png_path, orig_w, orig_h
+
+
 async def download_asset(
     url: str,
     dest_path: Path,
     *,
     http_client: Optional[httpx.AsyncClient] = None,
 ) -> Path:
-    """Download a winning media asset via http(s) or copy a local file:// asset."""
+    """Download a winning media asset via http(s) with Wikimedia-compliant UA or copy a local file:// asset."""
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     parsed = urlparse(url)
 
@@ -93,21 +148,29 @@ async def download_asset(
     if parsed.scheme not in {"http", "https"}:
         raise ValueError(f"Unsupported asset URL scheme: '{parsed.scheme}' in '{url}'.")
 
+    headers = {"User-Agent": FOXET_USER_AGENT}
+
     async def _stream_with(client: httpx.AsyncClient) -> None:
-        async with client.stream("GET", url, follow_redirects=True) as response:
+        async with client.stream(
+            "GET",
+            url,
+            headers=headers,
+            follow_redirects=True,
+        ) as response:
             response.raise_for_status()
             with dest_path.open("wb") as handle:
-                async for chunk in response.aiter_bytes(chunk_size=65536):
+                async for chunk in response.aiter_bytes():
                     handle.write(chunk)
 
     if http_client is not None:
         await _stream_with(http_client)
     else:
-        async with httpx.AsyncClient(timeout=30.0) as managed_client:
+        async with httpx.AsyncClient(
+            timeout=30.0,
+            follow_redirects=True,
+            headers=headers,
+        ) as managed_client:
             await _stream_with(managed_client)
-
-    if not dest_path.exists() or dest_path.stat().st_size == 0:
-        raise RuntimeError(f"Downloaded media file was empty: {url}")
     return dest_path
 
 
@@ -136,7 +199,7 @@ async def _run_tracked_subprocess(
             stdout_bytes, stderr_bytes = await comm_task
         else:
             cancel_wait = asyncio.create_task(cancel_event.wait())
-            done, pending = await asyncio.wait(
+            done, _pending = await asyncio.wait(
                 {comm_task, cancel_wait},
                 return_when=asyncio.FIRST_COMPLETED,
             )
@@ -287,19 +350,18 @@ def _build_image_command(
     fps: int,
     encoder: str,
     safe_single_thread: bool,
+    video_format: VideoFormat = "16:9",
 ) -> list[str]:
-    frames = max(2, int(round(scene_duration_sec * fps)))
-    # Pre-scale to 2x target aspect ratio, then apply subtle smooth Ken Burns zoom + pan.
-    up_w = width * 2
-    up_h = height * 2
+    total_frames = max(2, int(round(scene_duration_sec * fps)))
+    denom = max(total_frames - 1, 1)
+    up_w, up_h = KEN_BURNS_UPSCALE_DIMENSIONS[video_format]
     vf = (
-        f"scale={up_w}:{up_h}:force_original_aspect_ratio=increase,"
-        f"crop={up_w}:{up_h},"
+        f"scale={up_w}:{up_h}:flags=lanczos,"
         f"setsar=1,"
-        f"zoompan=z='min(1.0+0.08*on/{frames},1.08)':"
-        f"x='iw/2-(iw/zoom/2)+(on/{frames}-0.5)*iw*0.03':"
+        f"zoompan=z='min(1.08,1+0.08*on/{denom})':"
+        f"x='iw/2-(iw/zoom/2)':"
         f"y='ih/2-(ih/zoom/2)':"
-        f"d={frames}:s={width}x{height}:fps={fps},"
+        f"d={total_frames}:s={width}x{height}:fps={fps},"
         f"format=yuv420p"
     )
     cmd = [
@@ -312,14 +374,18 @@ def _build_image_command(
         str(input_path),
         "-vf",
         vf,
+        "-r",
+        str(fps),
         "-frames:v",
-        str(frames),
+        str(total_frames),
         "-t",
         f"{scene_duration_sec:.3f}",
         "-an",
         *encoder_quality_args(encoder),
         "-c:v",
         encoder,
+        "-pix_fmt",
+        "yuv420p",
         "-movflags",
         "+faststart",
     ]
@@ -379,41 +445,93 @@ async def render_scene_clip(
     http_client: Optional[httpx.AsyncClient] = None,
     cancel_event: Optional[asyncio.Event] = None,
     register_process: Optional[Callable[[Optional[asyncio.subprocess.Process]], None]] = None,
+    coverr_api_key: str = "",
 ) -> ClipRenderOutcome:
-    """Download winning asset (if any), cut/scale/animate with encoder failover, or render black filler."""
+    """Download, encode, and verify one scene clip, retrying HD thumbnails & alternates before black filler."""
     width, height = target_dimensions(video_format, resolution_preset)
+    min_hd_w, min_hd_h = MIN_HD_RESOLUTION_BY_FORMAT[video_format]
     warnings: list[str] = []
     output_path.parent.mkdir(parents=True, exist_ok=True)
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    clip = scene.selected_clip
-    if clip is not None:
-        asset_url = clip.primary_asset_url()
-        ext = Path(urlparse(asset_url).path).suffix.lower()
-        if not ext:
-            ext = ".jpg" if clip.media_type == "image" else ".mp4"
-        raw_input_path = work_dir / f"{scene.id}_raw{ext}"
+    candidates: list[MediaClip] = []
+    if scene.selected_clip is not None:
+        candidates.append(scene.selected_clip)
+    candidates.extend(scene.alternates)
 
-        download_ok = False
-        try:
-            await download_asset(asset_url, raw_input_path, http_client=http_client)
-            download_ok = True
-        except ExportCancelledError:
-            raise
-        except Exception as exc:
-            warnings.append(
-                f"Failed to download {clip.id} for {scene.id} ({exc}); falling back to black filler."
+    if not candidates:
+        warnings.append(
+            f"{scene.id}: no selected or alternate clip available; using black filler fallback."
+        )
+
+    for candidate_idx, clip in enumerate(candidates):
+        if cancel_event is not None and cancel_event.is_set():
+            raise ExportCancelledError("Export cancelled before rendering scene clip.")
+
+        # Build prioritized URL attempts for this clip:
+        # (url, is_image_attempt, check_image_hd_floor, label)
+        url_attempts: list[tuple[str, bool, bool, str]] = []
+        primary_url = clip.primary_asset_url()
+
+        if clip.provider == "coverr" and coverr_api_key.strip():
+            try:
+                fresh_url = await fetch_coverr_fresh_download_url(
+                    clip.provider_id,
+                    coverr_api_key,
+                    http_client=http_client,
+                )
+                if fresh_url:
+                    url_attempts.append((fresh_url, False, False, "refreshed Coverr download URL"))
+            except Exception as exc:
+                warnings.append(
+                    f"{scene.id}: failed refreshing Coverr URL for {clip.id} ({exc}); trying stored URL."
+                )
+
+        if primary_url:
+            url_attempts.append(
+                (primary_url, clip.media_type == "image", False, "primary URL")
             )
 
-        if download_ok:
-            for encoder in encoder_session.candidates_for_clip():
-                if cancel_event is not None and cancel_event.is_set():
-                    raise ExportCancelledError("Export cancelled before encoding.")
+        if clip.thumbnail_url and clip.thumbnail_url != primary_url:
+            url_attempts.append(
+                (clip.thumbnail_url, True, True, "HD thumbnail fallback")
+            )
 
-                if clip.media_type == "image":
-                    cmd = _build_image_command(
+        for attempt_idx, (asset_url, as_image, enforce_thumb_hd, attempt_label) in enumerate(url_attempts):
+            parsed = urlparse(asset_url)
+            raw_ext = Path(unquote(parsed.path)).suffix or (".jpg" if as_image else ".mp4")
+            raw_download_path = work_dir / f"{scene.id}_cand{candidate_idx}_{attempt_idx}{raw_ext}"
+            prep_png_path = work_dir / f"{scene.id}_cand{candidate_idx}_{attempt_idx}_prep.png"
+
+            try:
+                await download_asset(asset_url, raw_download_path, http_client=http_client)
+                effective_input = raw_download_path
+                if as_image:
+                    _, img_w, img_h = await asyncio.to_thread(
+                        preprocess_image_to_rgb_png,
+                        raw_download_path,
+                        prep_png_path,
+                        target_width=width,
+                        target_height=height,
+                    )
+                    if enforce_thumb_hd and (img_w < min_hd_w or img_h < min_hd_h):
+                        raise RuntimeError(
+                            f"Fallback thumbnail {img_w}x{img_h} is below HD floor {min_hd_w}x{min_hd_h}."
+                        )
+                    effective_input = prep_png_path
+            except ExportCancelledError:
+                raise
+            except Exception as exc:
+                warnings.append(
+                    f"{scene.id}: failed downloading/preparing {clip.id} ({attempt_label}): {exc}"
+                )
+                continue
+
+            for encoder in encoder_session.candidates_for_clip():
+                cmd = (
+                    _build_image_command(
                         ffmpeg_bin=ffmpeg_bin,
-                        input_path=raw_input_path,
+                        input_path=effective_input,
                         output_path=output_path,
                         scene_duration_sec=scene.duration_sec,
                         width=width,
@@ -421,11 +539,12 @@ async def render_scene_clip(
                         fps=fps,
                         encoder=encoder,
                         safe_single_thread=safe_single_thread,
+                        video_format=video_format,
                     )
-                else:
-                    cmd = _build_video_command(
+                    if as_image
+                    else _build_video_command(
                         ffmpeg_bin=ffmpeg_bin,
-                        input_path=raw_input_path,
+                        input_path=effective_input,
                         output_path=output_path,
                         clip=clip,
                         scene_duration_sec=scene.duration_sec,
@@ -435,7 +554,7 @@ async def render_scene_clip(
                         encoder=encoder,
                         safe_single_thread=safe_single_thread,
                     )
-
+                )
                 try:
                     rc, _stdout, stderr = await _run_tracked_subprocess(
                         cmd,
@@ -452,6 +571,10 @@ async def render_scene_clip(
                         expected_height=height,
                         expected_duration_sec=scene.duration_sec,
                     )
+                    if scene.selected_clip is None:
+                        warnings.append(
+                            f"{scene.id}: selected_clip was empty; rendered alternate {clip.id} instead."
+                        )
                     return ClipRenderOutcome(
                         scene_id=scene.id,
                         output_path=output_path,
@@ -459,26 +582,18 @@ async def render_scene_clip(
                         real_clip_rendered=True,
                         encoder_used=encoder,
                         warnings=warnings,
+                        used_clip=clip,
                     )
                 except ExportCancelledError:
                     raise
                 except Exception as exc:
-                    dropped = encoder_session.record_failure(encoder)
-                    msg = f"Encoder '{encoder}' failed on {scene.id} ({exc})"
-                    if dropped:
-                        msg += "; dropped for remainder of export session."
-                    warnings.append(msg)
+                    encoder_session.record_failure(encoder)
+                    warnings.append(
+                        f"{scene.id}: encoder '{encoder}' failed for {clip.id} ({attempt_label}): {exc}"
+                    )
                     output_path.unlink(missing_ok=True)
 
-            warnings.append(
-                f"All encoders failed for {scene.id}; falling back to black filler."
-            )
-    else:
-        warnings.append(
-            f"Scene {scene.id} has no selected clip; rendering black filler."
-        )
-
-    # Render black filler fallback.
+    # Render black filler fallback only after primary clip, HD thumbnail, and alternates fail.
     last_filler_error: Optional[str] = None
     for encoder in encoder_session.candidates_for_clip():
         filler_cmd = _build_black_filler_command(
@@ -514,6 +629,7 @@ async def render_scene_clip(
                 real_clip_rendered=False,
                 encoder_used=encoder,
                 warnings=warnings,
+                used_clip=None,
             )
         except ExportCancelledError:
             raise

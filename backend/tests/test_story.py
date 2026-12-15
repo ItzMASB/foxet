@@ -128,8 +128,7 @@ async def test_story_service_fails_fast_on_gemini_api_error_without_per_scene_re
     # Fail fast: called exactly once across all scenes, never retried per scene.
     assert call_count == 1
     assert result.story_engine == "local_fallback"
-    assert len(result.warnings) == 1
-    assert "Falling back immediately" in result.warnings[0]
+    assert any("Falling back immediately" in w for w in result.warnings)
     for scene in _sample_scenes():
         plan = result.plans_by_scene_id[scene.id]
         assert plan.source == "fallback"

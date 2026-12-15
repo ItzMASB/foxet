@@ -20,7 +20,7 @@ export function SettingsModal({
   onClose,
   onSaved,
 }: SettingsModalProps) {
-  const [pexelsKey, setPexelsKey] = useState("");
+  const [coverrKey, setCoverrKey] = useState("");
   const [pixabayKey, setPixabayKey] = useState("");
   const [geminiKey, setGeminiKey] = useState("");
   const [geminiModel, setGeminiModel] = useState(
@@ -30,10 +30,10 @@ export function SettingsModal({
     settings?.visual_scoring_mode ?? "lite"
   );
   const [clearFlags, setClearFlags] = useState<{
-    pexels: boolean;
+    coverr: boolean;
     pixabay: boolean;
     gemini: boolean;
-  }>({ pexels: false, pixabay: false, gemini: false });
+  }>({ coverr: false, pixabay: false, gemini: false });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -48,10 +48,10 @@ export function SettingsModal({
 
     const payload: SettingsUpdateRequest = {};
 
-    if (clearFlags.pexels) {
-      payload.pexels_api_key = "";
-    } else if (pexelsKey.trim()) {
-      payload.pexels_api_key = pexelsKey.trim();
+    if (clearFlags.coverr) {
+      payload.coverr_api_key = "";
+    } else if (coverrKey.trim()) {
+      payload.coverr_api_key = coverrKey.trim();
     }
 
     if (clearFlags.pixabay) {
@@ -77,10 +77,10 @@ export function SettingsModal({
 
     try {
       const updated = await updateSettings(payload);
-      setPexelsKey("");
+      setCoverrKey("");
       setPixabayKey("");
       setGeminiKey("");
-      setClearFlags({ pexels: false, pixabay: false, gemini: false });
+      setClearFlags({ coverr: false, pixabay: false, gemini: false });
       onSaved(updated);
       onClose();
     } catch (err) {
@@ -194,16 +194,16 @@ export function SettingsModal({
 
         <form onSubmit={handleSave} className="space-y-4">
           {renderKeyField({
-            id: "pexels-key",
-            label: "Pexels API Key",
-            hint: "Enter Pexels API key",
-            configured: settings?.keys.pexels.configured ?? false,
-            masked: settings?.keys.pexels.masked ?? null,
-            value: pexelsKey,
-            cleared: clearFlags.pexels,
-            onChange: setPexelsKey,
+            id: "coverr-key",
+            label: "Coverr API Key",
+            hint: "Enter Coverr API key",
+            configured: settings?.keys.coverr.configured ?? false,
+            masked: settings?.keys.coverr.masked ?? null,
+            value: coverrKey,
+            cleared: clearFlags.coverr,
+            onChange: setCoverrKey,
             onToggleClear: () =>
-              setClearFlags((prev) => ({ ...prev, pexels: !prev.pexels })),
+              setClearFlags((prev) => ({ ...prev, coverr: !prev.coverr })),
           })}
 
           {renderKeyField({
@@ -291,8 +291,8 @@ export function SettingsModal({
                 Default: {settings?.default_visual_scoring_mode ?? "lite"}
               </span>
             </div>
-            <div className="grid grid-cols-2 gap-2">
-              {(["lite", "full"] as const).map((mode) => (
+            <div className="grid grid-cols-3 gap-2">
+              {(["gemini_vision", "lite", "full"] as const).map((mode) => (
                 <button
                   key={mode}
                   type="button"
@@ -303,9 +303,13 @@ export function SettingsModal({
                       : "border-slate-300 bg-white/70 text-slate-600 hover:border-slate-400 dark:border-white/10 dark:bg-slate-950/70 dark:text-slate-300"
                   }`}
                 >
-                  <div className="font-semibold uppercase">{mode}</div>
+                  <div className="font-semibold uppercase">
+                    {mode === "gemini_vision" ? "AI Vision" : mode}
+                  </div>
                   <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                    {mode === "full"
+                    {mode === "gemini_vision"
+                      ? "Multimodal AI frame check"
+                      : mode === "full"
                       ? "Local OpenCLIP frame scoring"
                       : "Fast metadata & semantic scoring"}
                   </div>

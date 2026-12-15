@@ -1,8 +1,7 @@
-"""Gemini story understanding with fail-fast error handling and local keyword fallback."""
+"""Theme-locked story understanding via multi-failover LLM router with local keyword fallback."""
 
 from __future__ import annotations
 
-import asyncio
 import json
 import math
 import re
@@ -10,14 +9,12 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
-from google import genai
-from google.genai import errors as genai_errors
-from google.genai import types
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.config import AppConfig
 from app.models.settings import StoredSettings
 from app.models.timeline import GenerationSettings, StoryEngine, VisualQuerySource
+from app.services.llm_router import LLMRouter, LLMRouterError, LLMRouterSession
 from app.services.pacing import PacedScene
 
 STOPWORDS: frozenset[str] = frozenset(
@@ -42,8 +39,12 @@ STOPWORDS: frozenset[str] = frozenset(
     }
 )
 
-_TOKEN_RE = re.compile(r"[a-zA-Z0-9]+(?:'[a-zA-Z0-9]+)?")
+# Generic standalone words that trigger irrelevant stock footage when sent unanchored.
+GENERIC_VAGUE_WORDS: frozenset[str] = frozenset(
+    {"giant", "back", "home", "tiny", "big", "small", "huge", "large", "great", "little", "new", "old"}
+)
 
+_TOKEN_RE = re.compile(r"[a-zA-Z0-9]+(?:'[a-zA-Z0-9]+)?")
 
 _KNOWN_REAL_PHOTO_ENTITIES: tuple[str, ...] = (
     "apollo 11",
@@ -89,14 +90,12 @@ def detect_real_photo_entity(spoken_line: str) -> tuple[bool, Optional[str]]:
     lowered = text.lower()
     for phrase in _KNOWN_REAL_PHOTO_ENTITIES:
         if re.search(rf"\b{re.escape(phrase)}\b", lowered):
-            # Preserve casing from original text if possible.
             match = re.search(rf"\b{re.escape(phrase)}\b", text, flags=re.IGNORECASE)
             return True, (match.group(0) if match else phrase.title())
 
     for match in _PROPER_PHRASE_RE.finditer(text):
         candidate = " ".join(match.group(1).split())
         parts = candidate.split()
-        # Drop sentence-initial stopwords/prepositions like "In Paris" -> single token.
         while parts and parts[0].lower() in STOPWORDS:
             parts.pop(0)
         if len(parts) >= 2:
@@ -111,33 +110,36 @@ def detect_real_photo_entity(spoken_line: str) -> tuple[bool, Optional[str]]:
 
 
 class StorySceneQuery(BaseModel):
-    """Structured Gemini output for a single scene."""
+    """Structured AI output for a single scene."""
 
     model_config = ConfigDict(extra="ignore")
 
     scene_id: str
     visual_query: str = Field(..., min_length=1)
+    fallback_query: Optional[str] = None
     visual_keywords: list[str] = Field(default_factory=list)
     prefers_real_photo: bool = False
     entity_focus: Optional[str] = None
 
 
 class StoryQueryBatch(BaseModel):
-    """Structured Gemini batch response covering all scenes."""
+    """Structured AI batch response covering the whole video theme and all scenes."""
 
     model_config = ConfigDict(extra="ignore")
 
+    story_theme: Optional[str] = None
     scenes: list[StorySceneQuery] = Field(default_factory=list)
 
 
 @dataclass(frozen=True)
 class SceneVisualPlan:
-    """Resolved visual query, keywords, and real-photo preference for a scene."""
+    """Resolved visual query, thematic fallback query, keywords, and real-photo preference."""
 
     scene_id: str
     visual_query: str
     visual_keywords: list[str]
     source: VisualQuerySource
+    fallback_query: str = ""
     prefers_real_photo: bool = False
     entity_focus: Optional[str] = None
 
@@ -150,6 +152,7 @@ class StoryUnderstandingResult:
     story_engine: StoryEngine
     gemini_model: Optional[str]
     warnings: list[str]
+    story_theme: Optional[str] = None
 
 
 def _tokenize(text: str) -> list[str]:
@@ -161,14 +164,64 @@ def _tokenize(text: str) -> list[str]:
     return tokens
 
 
+def _normalize_2_to_4_word_query(
+    candidate: str,
+    *,
+    theme_tokens: list[str],
+    backup_tokens: list[str],
+) -> str:
+    """Guarantee a concrete 2-4 word visual search phrase and never return isolated vague words."""
+    words = [w for w in candidate.strip().split() if w]
+    # Remove single isolated vague word or expand with concrete theme context.
+    cleaned_non_stop = [w for w in words if w.lower() not in STOPWORDS]
+    if len(cleaned_non_stop) == 1 and cleaned_non_stop[0].lower() in GENERIC_VAGUE_WORDS:
+        words = list(cleaned_non_stop)
+    elif len(words) >= 2:
+        # Keep existing concrete phrase trimmed to max 4 words.
+        return " ".join(words[:4])
+
+    seen_lower = {w.lower() for w in words}
+    for pool in (backup_tokens, theme_tokens):
+        for tok in pool:
+            if tok.lower() not in seen_lower and tok.lower() not in GENERIC_VAGUE_WORDS:
+                words.append(tok)
+                seen_lower.add(tok.lower())
+            if len(words) >= 3:
+                break
+        if len(words) >= 3:
+            break
+
+    # If the original 1-word query was purely generic ("giant", "back", "home", "tiny") and had only 1 companion,
+    # ensure at least 2 words are returned.
+    if len(words) == 1:
+        for extra in ("documentary", "footage"):
+            if extra not in seen_lower:
+                words.append(extra)
+                break
+    return " ".join(words[:4])
+
+
+def _infer_local_story_theme(full_transcript: str) -> str:
+    tokens = _tokenize(full_transcript)
+    counts = Counter(tokens)
+    concrete = [tok for tok, _ in counts.most_common(10) if tok not in GENERIC_VAGUE_WORDS]
+    if len(concrete) >= 2:
+        return " ".join(concrete[:3])
+    if tokens:
+        fallback = [tok for tok, _ in counts.most_common(3)]
+        return " ".join(fallback)
+    return "cinematic nature landscape"
+
+
 def extract_local_visual_queries(
     full_transcript: str,
     scenes: list[PacedScene],
-) -> dict[str, SceneVisualPlan]:
-    """Pure-Python TF-IDF-style keyword extraction fallback across all scenes."""
-    global_tokens = _tokenize(full_transcript)
-    global_counts = Counter(global_tokens)
-    global_top = [tok for tok, _ in global_counts.most_common(5)]
+) -> tuple[dict[str, SceneVisualPlan], str]:
+    """Pure-Python TF-IDF keyword extraction fallback generating theme-locked 2-4 word queries."""
+    story_theme = _infer_local_story_theme(full_transcript)
+    theme_tokens = _tokenize(story_theme)
+    global_counts = Counter(_tokenize(full_transcript))
+    global_top = [tok for tok, _ in global_counts.most_common(6) if tok not in GENERIC_VAGUE_WORDS]
 
     scene_tokens_list = [_tokenize(scene.spoken_line) for scene in scenes]
     doc_freq: Counter[str] = Counter()
@@ -184,6 +237,7 @@ def extract_local_visual_queries(
         scored = sorted(
             tf.keys(),
             key=lambda tok: (
+                0 if tok in GENERIC_VAGUE_WORDS else 1,
                 tf[tok] * (math.log((num_docs + 1) / (1 + doc_freq[tok])) + 1.0),
                 global_counts[tok],
                 -tokens.index(tok),
@@ -198,26 +252,37 @@ def extract_local_visual_queries(
                 if len(keywords) >= 3:
                     break
         if not keywords:
-            keywords = ["cinematic", "lifestyle", "motion"]
+            keywords = theme_tokens[:3] or ["cinematic", "lifestyle", "motion"]
 
-        query = entity_focus if prefers_photo and entity_focus else " ".join(keywords[:4])
+        raw_query = (
+            entity_focus
+            if prefers_photo and entity_focus and len(entity_focus.split()) >= 2
+            else " ".join(keywords[:3])
+        )
+        visual_query = _normalize_2_to_4_word_query(
+            raw_query,
+            theme_tokens=theme_tokens,
+            backup_tokens=keywords,
+        )
+        fallback_query = _normalize_2_to_4_word_query(
+            story_theme,
+            theme_tokens=theme_tokens,
+            backup_tokens=keywords,
+        )
         plans[scene.id] = SceneVisualPlan(
             scene_id=scene.id,
-            visual_query=query,
+            visual_query=visual_query,
             visual_keywords=keywords[:4],
             source="fallback",
+            fallback_query=fallback_query,
             prefers_real_photo=prefers_photo,
             entity_focus=entity_focus,
         )
 
-    return plans
+    return plans, story_theme
 
 
-def _default_gemini_client_factory(api_key: str) -> Any:
-    return genai.Client(api_key=api_key)
-
-
-def _build_gemini_prompt(
+def _build_story_prompt(
     full_transcript: str,
     scenes: list[PacedScene],
     settings: GenerationSettings,
@@ -234,73 +299,39 @@ def _build_gemini_prompt(
         for scene in scenes
     ]
     return (
-        "You are a video B-roll director. Given the full voiceover transcript and contiguous scenes, "
-        "generate cohesive, concrete, stock-footage-friendly visual search queries for each scene.\n"
+        "You are a documentary & B-roll film director. Analyze the full transcript FIRST to extract a concise "
+        "global story_theme (2 to 4 words, e.g. 'deep space exploration' or 'ancient roman history'), then generate "
+        "concrete, theme-locked visual stock search queries for every scene.\n"
         f"Target aspect format: {settings.format}\n"
         f"Pacing profile: {settings.pace}\n"
         f"Hook mode: {settings.hook}\n\n"
-        "Guidelines:\n"
-        "- Return one entry per scene_id in the exact scene_id format provided.\n"
-        "- visual_query must be 3 to 7 descriptive words suited for stock video or photo search (concrete subjects, actions, environments).\n"
-        "- visual_keywords must contain 2 to 4 concise search keywords.\n"
-        "- Set prefers_real_photo=true and entity_focus to the named subject whenever a scene mentions a real public figure, landmark, monument, space mission, or historical event.\n"
-        "- Maintain narrative continuity across adjacent scenes.\n\n"
+        "Strict rules:\n"
+        "- Return top-level story_theme (2 to 4 words) plus one scenes entry per scene_id.\n"
+        "- visual_query MUST be a concrete 2 to 4 word phrase anchored in story_theme and the spoken line "
+        "(e.g. 'Saturn rings deep space', 'Mars rover dusty crater').\n"
+        "- NEVER emit isolated ambiguous single words like 'giant', 'back', 'home', or 'tiny'.\n"
+        "- fallback_query MUST be a broader 2 to 3 word thematic backup phrase grounded in story_theme.\n"
+        "- visual_keywords must contain 2 to 4 concrete search words.\n"
+        "- Set prefers_real_photo=true and entity_focus to the specific subject whenever a scene mentions a real public figure, landmark, monument, space mission, or historical event.\n\n"
         f"Full transcript:\n{full_transcript}\n\n"
         f"Scenes JSON:\n{json.dumps(scene_payload, ensure_ascii=False)}"
     )
 
 
-def _parse_gemini_batch(response: Any) -> StoryQueryBatch:
-    parsed = getattr(response, "parsed", None)
-    if isinstance(parsed, StoryQueryBatch):
-        return parsed
-    if isinstance(parsed, dict):
-        return StoryQueryBatch.model_validate(parsed)
-
-    raw_text = (getattr(response, "text", None) or "").strip()
-    if not raw_text:
-        raise ValueError("Gemini returned an empty response.")
-    if raw_text.startswith("```"):
-        lines = raw_text.splitlines()
-        if lines and lines[0].startswith("```"):
-            lines = lines[1:]
-        if lines and lines[-1].startswith("```"):
-            lines = lines[:-1]
-        raw_text = "\n".join(lines).strip()
-    return StoryQueryBatch.model_validate_json(raw_text)
-
-
 class StoryService:
-    """Generates scene-by-scene B-roll visual queries using Gemini with fail-fast local fallback."""
+    """Generates theme-locked scene visual queries via multi-failover LLMRouter with local fallback."""
 
     def __init__(
         self,
         config: AppConfig,
         client_factory: Optional[Callable[[str], Any]] = None,
+        llm_router: Optional[LLMRouter] = None,
     ) -> None:
         self._config = config
-        self._client_factory = client_factory or _default_gemini_client_factory
-
-    def _call_gemini_once(
-        self,
-        api_key: str,
-        model_name: str,
-        prompt: str,
-    ) -> StoryQueryBatch:
-        client = self._client_factory(api_key)
-        response = client.models.generate_content(
-            model=model_name,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                system_instruction=(
-                    "Return structured JSON matching the requested schema with concrete visual stock-video queries and real-photo flags."
-                ),
-                temperature=0.3,
-                response_mime_type="application/json",
-                response_schema=StoryQueryBatch,
-            ),
+        self._llm_router = llm_router or LLMRouter(
+            config,
+            gemini_client_factory=client_factory,
         )
-        return _parse_gemini_batch(response)
 
     async def generate_visual_queries(
         self,
@@ -308,63 +339,68 @@ class StoryService:
         scenes: list[PacedScene],
         settings: GenerationSettings,
         stored_settings: StoredSettings,
+        *,
+        router_session: Optional[LLMRouterSession] = None,
     ) -> StoryUnderstandingResult:
-        """Generate visual queries via Gemini or fail fast to local keyword extraction."""
-        fallback_plans = extract_local_visual_queries(full_transcript, scenes)
-        model_name = (stored_settings.gemini_model or self._config.gemini_model).strip()
-        api_key = (stored_settings.gemini_api_key or "").strip()
+        """Generate theme-locked 2-4 word visual queries via prioritized AI failover or local fallback."""
+        fallback_plans, local_theme = extract_local_visual_queries(full_transcript, scenes)
+        session = router_session or self._llm_router.new_session(stored_settings)
 
-        if not api_key:
+        if not session.has_usable_text_slots():
             return StoryUnderstandingResult(
                 plans_by_scene_id=fallback_plans,
+                story_theme=local_theme,
                 story_engine="local_fallback",
                 gemini_model=None,
                 warnings=[
-                    "Gemini API key is not configured; used local keyword extraction fallback."
+                    "AI provider slot is not configured; used local keyword extraction fallback."
                 ],
             )
 
-        prompt = _build_gemini_prompt(full_transcript, scenes, settings)
+        prompt = _build_story_prompt(full_transcript, scenes, settings)
         try:
-            batch = await asyncio.to_thread(
-                self._call_gemini_once,
-                api_key,
-                model_name,
-                prompt,
+            batch, _slot_id, provider_name, used_model = await session.generate_json(
+                prompt=prompt,
+                response_model=StoryQueryBatch,
+                system_instruction=(
+                    "Return valid JSON matching StoryQueryBatch with a global story_theme and concrete 2-4 word visual queries per scene."
+                ),
             )
-        except genai_errors.APIError as exc:
+        except LLMRouterError as exc:
             warning = (
-                f"Gemini API error (model={model_name}, code={getattr(exc, 'code', 'unknown')}): "
-                f"{exc}. Falling back immediately to local keyword extraction."
-            )
-            return StoryUnderstandingResult(
-                plans_by_scene_id=fallback_plans,
-                story_engine="local_fallback",
-                gemini_model=model_name,
-                warnings=[warning],
-            )
-        except Exception as exc:
-            warning = (
-                f"Gemini story understanding failed (model={model_name}): {exc}. "
+                f"AI story understanding failed across configured providers ({exc}). "
                 "Falling back immediately to local keyword extraction."
             )
             return StoryUnderstandingResult(
                 plans_by_scene_id=fallback_plans,
+                story_theme=local_theme,
                 story_engine="local_fallback",
-                gemini_model=model_name,
-                warnings=[warning],
+                gemini_model=None,
+                warnings=[*session.warnings, warning],
+            )
+        except Exception as exc:
+            warning = (
+                f"AI story understanding failed ({exc}). Falling back immediately to local keyword extraction."
+            )
+            return StoryUnderstandingResult(
+                plans_by_scene_id=fallback_plans,
+                story_theme=local_theme,
+                story_engine="local_fallback",
+                gemini_model=None,
+                warnings=[*session.warnings, warning],
             )
 
+        resolved_theme = " ".join((batch.story_theme or "").strip().split()) or local_theme
+        theme_tokens = _tokenize(resolved_theme)
         by_id = {item.scene_id: item for item in batch.scenes}
         resolved: dict[str, SceneVisualPlan] = {}
-        warnings: list[str] = []
+        warnings: list[str] = list(session.warnings)
         missing_count = 0
 
         for scene in scenes:
             item = by_id.get(scene.id)
             fallback_plan = fallback_plans[scene.id]
             if item and item.visual_query.strip():
-                clean_query = " ".join(item.visual_query.strip().split())
                 clean_keywords = [
                     " ".join(kw.strip().split())
                     for kw in item.visual_keywords
@@ -372,6 +408,19 @@ class StoryService:
                 ][:5]
                 if not clean_keywords:
                     clean_keywords = fallback_plan.visual_keywords
+
+                clean_query = _normalize_2_to_4_word_query(
+                    " ".join(item.visual_query.strip().split()),
+                    theme_tokens=theme_tokens,
+                    backup_tokens=_tokenize(" ".join(clean_keywords)) or theme_tokens,
+                )
+                raw_fallback = " ".join((item.fallback_query or "").strip().split()) or resolved_theme
+                clean_fallback = _normalize_2_to_4_word_query(
+                    raw_fallback,
+                    theme_tokens=theme_tokens,
+                    backup_tokens=theme_tokens,
+                )
+
                 prefers_photo = bool(item.prefers_real_photo or fallback_plan.prefers_real_photo)
                 entity_focus = (
                     " ".join(item.entity_focus.strip().split())
@@ -383,6 +432,7 @@ class StoryService:
                     visual_query=clean_query,
                     visual_keywords=clean_keywords,
                     source="gemini",
+                    fallback_query=clean_fallback,
                     prefers_real_photo=prefers_photo,
                     entity_focus=entity_focus,
                 )
@@ -391,23 +441,27 @@ class StoryService:
                 resolved[scene.id] = fallback_plan
 
         if missing_count == len(scenes):
+            warnings.append(
+                f"{provider_name} ({used_model}) omitted all matching scene_ids; used local keyword extraction fallback."
+            )
             return StoryUnderstandingResult(
                 plans_by_scene_id=fallback_plans,
+                story_theme=resolved_theme,
                 story_engine="local_fallback",
-                gemini_model=model_name,
-                warnings=[
-                    f"Gemini response (model={model_name}) did not include any matching scene_ids; used local keyword extraction fallback."
-                ],
+                gemini_model=f"{provider_name}:{used_model}" if provider_name != "gemini" else used_model,
+                warnings=list(dict.fromkeys(warnings)),
             )
 
         if missing_count > 0:
             warnings.append(
-                f"Gemini omitted {missing_count} scene(s); local keyword extraction filled those scene(s)."
+                f"{provider_name} ({used_model}) omitted {missing_count} scene(s); local keyword extraction filled those scene(s)."
             )
 
+        model_label = used_model if provider_name == "gemini" else f"{provider_name}:{used_model}"
         return StoryUnderstandingResult(
             plans_by_scene_id=resolved,
+            story_theme=resolved_theme,
             story_engine="gemini",
-            gemini_model=model_name,
-            warnings=warnings,
+            gemini_model=model_label,
+            warnings=list(dict.fromkeys(warnings)),
         )

@@ -68,48 +68,53 @@ def test_full_async_pipeline_produces_valid_timeline_json(
             models=SimpleNamespace(
                 generate_content=lambda **_kw: SimpleNamespace(
                     parsed=StoryQueryBatch(
+                        story_theme="city morning commuters",
                         scenes=[
                             StorySceneQuery(
                                 scene_id="scene_001",
-                                visual_query="morning commuters busy downtown street",
+                                visual_query="morning commuters busy downtown",
+                                fallback_query="city street morning",
                                 visual_keywords=["morning", "commuters", "downtown"],
                             ),
                             StorySceneQuery(
                                 scene_id="scene_002",
-                                visual_query="neon signs glowing wet city street",
-                                visual_keywords=["neon", "street", "rain"],
+                                visual_query="neon signs wet street",
+                                fallback_query="city night street",
+                                visual_keywords=["neon", "street", "wet"],
                             ),
-                        ]
+                        ],
                     )
                 )
             )
         )
 
     def media_handler(request: httpx.Request) -> httpx.Response:
-        if request.url.host == "api.pexels.com":
+        if request.url.host == "api.coverr.co":
             return httpx.Response(
                 200,
                 json={
-                    "videos": [
+                    "hits": [
                         {
-                            "id": idx,
+                            "id": f"cv_{idx}",
+                            "title": "morning commuters neon wet city street downtown",
                             "duration": 10,
-                            "url": f"https://www.pexels.com/video/street-{idx}/",
-                            "image": f"https://images.pexels.com/{idx}.jpg",
-                            "user": {"name": f"PexUser{idx}", "url": f"https://pexels.com/@{idx}"},
-                            "video_files": [
-                                {
-                                    "file_type": "video/mp4",
-                                    "width": 1920,
-                                    "height": 1080,
-                                    "link": f"https://videos.pexels.com/{idx}.mp4",
-                                }
-                            ],
+                            "max_width": 1920,
+                            "max_height": 1080,
+                            "is_premium": False,
+                            "is_ai_generated": False,
+                            "url": f"https://coverr.co/videos/street-{idx}",
+                            "poster": f"https://cdn.coverr.co/{idx}.jpg",
+                            "urls": {
+                                "mp4": f"https://cdn.coverr.co/{idx}.mp4",
+                                "mp4_download": f"https://cdn.coverr.co/{idx}_dl.mp4",
+                            },
                         }
                         for idx in (11, 12, 13)
                     ]
                 },
             )
+        if request.url.host in ("cdn.coverr.co", "i.vimeocdn.com"):
+            return httpx.Response(200, content=b"\x89PNG\r\n\x1a\nfakethumb")
         return httpx.Response(
             200,
             json={
@@ -117,7 +122,7 @@ def test_full_async_pipeline_produces_valid_timeline_json(
                     {
                         "id": idx,
                         "duration": 12,
-                        "tags": "city street neon commuters",
+                        "tags": "morning city street neon wet commuters downtown",
                         "user": f"PixUser{idx}",
                         "user_id": idx,
                         "pageURL": f"https://pixabay.com/videos/id-{idx}/",
@@ -149,9 +154,10 @@ def test_full_async_pipeline_produces_valid_timeline_json(
         settings_resp = client.put(
             "/api/settings",
             json={
-                "pexels_api_key": "px_test_12345",
+                "coverr_api_key": "cv_test_12345",
                 "pixabay_api_key": "pb_test_67890",
                 "gemini_api_key": "gm_test_abcde",
+                "ai_clip_verification": False,
             },
         )
         assert settings_resp.status_code == 200

@@ -9,10 +9,11 @@ from typing import Optional
 
 from platformdirs import user_data_dir
 
-TIMELINE_SCHEMA_VERSION = "1.1.0"
+TIMELINE_SCHEMA_VERSION = "1.2.0"
 ALLOWED_BIND_HOST = "127.0.0.1"
 ALLOWED_TRUSTED_HOSTS: tuple[str, ...] = ("127.0.0.1", "localhost")
 DEFAULT_PORT = 8000
+FOXET_USER_AGENT = "Foxet/0.1.0 (https://github.com/ItzMASB/foxet; local desktop app)"
 
 DEFAULT_WHISPER_MODEL = "base"
 DEFAULT_WHISPER_DEVICE = "auto"
@@ -21,9 +22,18 @@ AVAILABLE_GEMINI_MODELS: tuple[str, ...] = (
     "gemini-3.5-flash-lite",
     "gemini-4-hydrogen",
 )
+DEFAULT_OPENROUTER_MODEL = "openrouter/free"
+DEFAULT_GROQ_MODEL = "openai/gpt-oss-20b"
+DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 DEFAULT_VISUAL_SCORING_MODE = "lite"
 BENCHMARK_CACHE_TTL_SECONDS = 7 * 24 * 60 * 60
 DEFAULT_EXPORT_FPS = 30
+
+MIN_HD_RESOLUTION_BY_FORMAT: dict[str, tuple[int, int]] = {
+    "16:9": (1280, 720),
+    "9:16": (720, 1280),
+    "1:1": (720, 720),
+}
 
 LOW_MATCH_SCORE_THRESHOLD = 0.45
 MIN_ALTERNATES_PER_SCENE = 3
@@ -156,9 +166,9 @@ class AppConfig:
             raise ValueError(f"Port must be between 1 and 65535, got {self.port}.")
         self.port = int(self.port)
         mode = self.visual_scoring_mode.strip().lower()
-        if mode not in {"full", "lite"}:
+        if mode not in {"gemini_vision", "full", "lite"}:
             raise ValueError(
-                f"Unsupported visual_scoring_mode '{self.visual_scoring_mode}'. Expected 'full' or 'lite'."
+                f"Unsupported visual_scoring_mode '{self.visual_scoring_mode}'. Expected 'gemini_vision', 'full', or 'lite'."
             )
         self.visual_scoring_mode = mode
 

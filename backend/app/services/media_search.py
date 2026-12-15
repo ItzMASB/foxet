@@ -1,4 +1,4 @@
-"""Parallel stock & real-photo media search with licensing guard, visual judging, and hook-first deduplication."""
+"""Parallel stock & archival media search with anti-AI/HD filters, query cache, Coverr+Pixabay, and second-pass fallback."""
 
 from __future__ import annotations
 
@@ -12,8 +12,10 @@ import httpx
 
 from app.config import (
     DEFAULT_VISUAL_SCORING_MODE,
+    FOXET_USER_AGENT,
     LOW_MATCH_SCORE_THRESHOLD,
     MIN_ALTERNATES_PER_SCENE,
+    MIN_HD_RESOLUTION_BY_FORMAT,
 )
 from app.models.settings import StoredSettings
 from app.models.timeline import (
@@ -24,18 +26,21 @@ from app.models.timeline import (
     VideoFormat,
     VisualScoringMode,
 )
+from app.services.coverr_provider import CoverrQuotaExceededError, search_coverr
 from app.services.licensing import normalize_commercial_license
+from app.services.llm_router import LLMRouterSession
 from app.services.pacing import PacedScene
 from app.services.photo_providers import (
+    search_europeana,
     search_nasa,
     search_openverse,
+    search_smithsonian,
     search_wikimedia,
     search_wikipedia,
 )
 from app.services.story import SceneVisualPlan
 from app.services.visual_judge import VisualJudge
 
-PEXELS_SEARCH_URL = "https://api.pexels.com/videos/search"
 PIXABAY_SEARCH_URL = "https://pixabay.com/api/videos/"
 
 TARGET_ASPECT_RATIOS: dict[VideoFormat, float] = {
@@ -44,11 +49,11 @@ TARGET_ASPECT_RATIOS: dict[VideoFormat, float] = {
     "1:1": 1.0,
 }
 
-PEXELS_ORIENTATIONS: dict[VideoFormat, str] = {
-    "16:9": "landscape",
-    "9:16": "portrait",
-    "1:1": "square",
-}
+_AI_OR_JUNK_VIDEO_RE = re.compile(
+    r"\b(?:ai[-_\s]?generated|midjourney|sora|runway|kling|stable[-_\s]?diffusion|"
+    r"cgi|3d[-_\s]?renders?|cartoons?|illustrations?|vectors?|animations?|animated|lego)\b",
+    re.IGNORECASE,
+)
 
 
 class ProviderAuthError(RuntimeError):
@@ -67,6 +72,7 @@ class SceneMediaMatch:
     selected_clip: Optional[MediaClip]
     alternates: list[MediaClip]
     needs_review: bool
+    review_reason: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -84,6 +90,8 @@ def _tokenize_text(text: str) -> set[str]:
 
 
 def _canonical_asset_key(clip: MediaClip) -> str:
+    if clip.provider == "coverr":
+        return f"coverr:{clip.provider_id}"
     url = clip.primary_asset_url()
     if not url:
         return clip.id
@@ -91,7 +99,28 @@ def _canonical_asset_key(clip: MediaClip) -> str:
     return f"{parsed.scheme}://{parsed.netloc}{parsed.path}".lower()
 
 
-def _compute_match_score(
+def _is_ai_or_junk_clip(clip: MediaClip) -> bool:
+    return bool(_AI_OR_JUNK_VIDEO_RE.search(clip.title or ""))
+
+
+def _clip_meets_quality_floor(
+    clip: MediaClip,
+    *,
+    video_format: VideoFormat,
+    scene_duration: float,
+) -> bool:
+    if _is_ai_or_junk_clip(clip):
+        return False
+    min_w, min_h = MIN_HD_RESOLUTION_BY_FORMAT[video_format]
+    if clip.width < min_w or clip.height < min_h:
+        return False
+    if clip.media_type == "video" and clip.duration_sec is not None:
+        if clip.duration_sec + 0.05 < scene_duration:
+            return False
+    return True
+
+
+def _compute_initial_score(
     *,
     width: int,
     height: int,
@@ -108,109 +137,25 @@ def _compute_match_score(
     aspect_score = max(0.0, 1.0 - min(aspect_diff, 1.0))
 
     min_dim = min(width, height)
-    resolution_score = min(1.0, max(0.2, min_dim / 720.0))
+    resolution_score = min(1.0, max(0.25, min_dim / 1080.0))
 
-    if clip_duration >= scene_duration:
-        duration_score = 0.95 if clip_duration > 60.0 else 1.0
-    else:
-        duration_score = max(0.2, clip_duration / max(scene_duration, 0.1))
+    duration_score = 1.0 if clip_duration >= scene_duration else max(0.15, clip_duration / max(scene_duration, 0.1))
 
     query_tokens = _tokenize_text(" ".join([query, *keywords]))
     clip_tokens = _tokenize_text(title_or_tags)
     if query_tokens and clip_tokens:
         overlap = len(query_tokens & clip_tokens) / len(query_tokens)
-        relevance_score = 0.55 + 0.45 * min(1.0, overlap)
+        relevance_score = 0.25 + 0.75 * min(1.0, overlap)
     else:
-        relevance_score = 0.65
+        relevance_score = 0.20
 
     total = (
-        0.35 * aspect_score
-        + 0.20 * resolution_score
-        + 0.20 * duration_score
-        + 0.25 * relevance_score
+        0.10 * aspect_score
+        + 0.07 * resolution_score
+        + 0.07 * duration_score
+        + 0.76 * relevance_score
     )
     return round(min(1.0, max(0.0, total)), 4)
-
-
-def _normalize_pexels_videos(
-    payload: dict[str, Any],
-    *,
-    scene_duration: float,
-    query: str,
-    keywords: list[str],
-    video_format: VideoFormat,
-) -> list[MediaClip]:
-    clips: list[MediaClip] = []
-    license_name = normalize_commercial_license("Pexels License")
-    if not license_name:
-        return clips
-
-    for item in payload.get("videos") or []:
-        provider_id = str(item.get("id") or "").strip()
-        if not provider_id:
-            continue
-
-        video_files = [
-            vf
-            for vf in (item.get("video_files") or [])
-            if vf.get("link") and (vf.get("width") or 0) > 0 and (vf.get("height") or 0) > 0
-        ]
-        if not video_files:
-            continue
-
-        mp4_files = [vf for vf in video_files if "mp4" in str(vf.get("file_type", "")).lower()]
-        pool = mp4_files or video_files
-        hd_candidates = [vf for vf in pool if int(vf.get("width", 0)) <= 1920]
-        primary_file = max(hd_candidates or pool, key=lambda vf: int(vf.get("width", 0)))
-        preview_file = min(pool, key=lambda vf: int(vf.get("width", 0)))
-
-        width = int(primary_file["width"])
-        height = int(primary_file["height"])
-        duration_sec = round(max(float(item.get("duration") or 5.0), 0.1), 3)
-
-        source_url = str(item.get("url") or f"https://www.pexels.com/video/{provider_id}/")
-        slug_title = source_url.rstrip("/").split("/")[-1].replace("-", " ")
-        user = item.get("user") or {}
-        creator_name = str(user.get("name") or "Pexels Creator").strip()
-        creator_url = user.get("url")
-
-        score = _compute_match_score(
-            width=width,
-            height=height,
-            clip_duration=duration_sec,
-            scene_duration=scene_duration,
-            title_or_tags=slug_title,
-            query=query,
-            keywords=keywords,
-            video_format=video_format,
-        )
-
-        clips.append(
-            MediaClip(
-                id=f"pexels:{provider_id}",
-                provider="pexels",
-                provider_id=provider_id,
-                media_type="video",
-                title=slug_title or f"Pexels video {provider_id}",
-                video_url=str(primary_file["link"]),
-                preview_url=str(preview_file["link"]),
-                thumbnail_url=item.get("image"),
-                duration_sec=duration_sec,
-                trim_start_sec=0.0,
-                width=width,
-                height=height,
-                aspect_ratio=round(width / height, 4),
-                match_score=score,
-                attribution=SourceAttribution(
-                    provider="pexels",
-                    creator_name=creator_name,
-                    creator_url=str(creator_url) if creator_url else None,
-                    source_url=source_url,
-                    license=license_name,
-                ),
-            )
-        )
-    return clips
 
 
 def _normalize_pixabay_videos(
@@ -221,18 +166,28 @@ def _normalize_pixabay_videos(
     keywords: list[str],
     video_format: VideoFormat,
 ) -> list[MediaClip]:
+    """Normalize Pixabay film results, rejecting AI/CGI tags and small/tiny streams."""
     clips: list[MediaClip] = []
     license_name = normalize_commercial_license("Pixabay Content License")
     if not license_name:
         return clips
+
+    min_w, min_h = MIN_HD_RESOLUTION_BY_FORMAT[video_format]
 
     for hit in payload.get("hits") or []:
         provider_id = str(hit.get("id") or "").strip()
         if not provider_id:
             continue
 
+        raw_tags = str(hit.get("tags") or "").strip()
+        user_name = str(hit.get("user") or "Pixabay Creator").strip()
+        if _AI_OR_JUNK_VIDEO_RE.search(f"{raw_tags} {user_name}"):
+            continue
+
         videos = hit.get("videos") or {}
-        variants: list[dict[str, Any]] = []
+        # Strictly pick highest HD stream (`large` or HD `medium`; never fall back to `small`/`tiny` below HD).
+        hd_variants: list[dict[str, Any]] = []
+        preview_variants: list[dict[str, Any]] = []
         for variant_name in ("large", "medium", "small", "tiny"):
             variant = videos.get(variant_name)
             if (
@@ -241,34 +196,37 @@ def _normalize_pixabay_videos(
                 and int(variant.get("width") or 0) > 0
                 and int(variant.get("height") or 0) > 0
             ):
-                variants.append(variant)
-        if not variants:
+                preview_variants.append(variant)
+                w = int(variant["width"])
+                h = int(variant["height"])
+                if variant_name in ("large", "medium") and w >= min_w and h >= min_h:
+                    hd_variants.append(variant)
+
+        if not hd_variants:
             continue
 
-        hd_variants = [v for v in variants if int(v["width"]) <= 1920]
-        primary = max(hd_variants or variants, key=lambda v: int(v["width"]))
-        preview = min(variants, key=lambda v: int(v["width"]))
+        # Pick highest resolution HD variant (large > medium).
+        primary = max(hd_variants, key=lambda v: (int(v["width"]) * int(v["height"]), int(v["width"])))
+        preview = min(preview_variants or hd_variants, key=lambda v: int(v["width"]))
 
         width = int(primary["width"])
         height = int(primary["height"])
         duration_sec = round(max(float(hit.get("duration") or 5.0), 0.1), 3)
-        tags = str(hit.get("tags") or "").strip()
-        creator_name = str(hit.get("user") or "Pixabay Creator").strip()
         user_id = hit.get("user_id")
         creator_url = (
-            f"https://pixabay.com/users/{creator_name}-{user_id}/"
+            f"https://pixabay.com/users/{user_name}-{user_id}/"
             if user_id
             else None
         )
         source_url = str(hit.get("pageURL") or f"https://pixabay.com/videos/id-{provider_id}/")
         thumb_url = primary.get("thumbnail") or preview.get("thumbnail") or hit.get("userImageURL")
 
-        score = _compute_match_score(
+        score = _compute_initial_score(
             width=width,
             height=height,
             clip_duration=duration_sec,
             scene_duration=scene_duration,
-            title_or_tags=tags,
+            title_or_tags=raw_tags,
             query=query,
             keywords=keywords,
             video_format=video_format,
@@ -280,7 +238,7 @@ def _normalize_pixabay_videos(
                 provider="pixabay",
                 provider_id=provider_id,
                 media_type="video",
-                title=tags or f"Pixabay video {provider_id}",
+                title=raw_tags or f"Pixabay video {provider_id}",
                 video_url=str(primary["url"]),
                 preview_url=str(preview["url"]),
                 thumbnail_url=str(thumb_url) if thumb_url else None,
@@ -292,7 +250,7 @@ def _normalize_pixabay_videos(
                 match_score=score,
                 attribution=SourceAttribution(
                     provider="pixabay",
-                    creator_name=creator_name,
+                    creator_name=user_name,
                     creator_url=creator_url,
                     source_url=source_url,
                     license=license_name,
@@ -314,7 +272,7 @@ def _parse_retry_after(header_value: Optional[str], attempt: int) -> float:
 
 
 class MediaSearchService:
-    """Async parallel stock & photo search service with visual judging and hook-first deduplication."""
+    """Async stock & archive search with query caching, HD/anti-AI floors, vision judging, and fallback pass."""
 
     def __init__(
         self,
@@ -343,8 +301,12 @@ class MediaSearchService:
         *,
         params: dict[str, Any],
         headers: Optional[dict[str, str]] = None,
+        secret_to_redact: str = "",
     ) -> dict[str, Any]:
         last_error: Optional[str] = None
+        merged_headers = {"User-Agent": FOXET_USER_AGENT}
+        if headers:
+            merged_headers.update(headers)
 
         for attempt in range(self._max_attempts):
             response: Optional[httpx.Response] = None
@@ -352,9 +314,17 @@ class MediaSearchService:
                 if provider in disabled_providers:
                     raise ProviderAuthError(provider, 401)
                 try:
-                    response = await client.get(url, params=params, headers=headers or {})
+                    response = await client.get(
+                        url,
+                        params=params,
+                        headers=merged_headers,
+                        follow_redirects=True,
+                    )
                 except httpx.HTTPError as exc:
-                    last_error = f"{provider} network error: {exc}"
+                    err_text = str(exc)
+                    if secret_to_redact:
+                        err_text = err_text.replace(secret_to_redact, "***")
+                    last_error = f"{provider} network error: {err_text}"
                 else:
                     if response.status_code in (401, 403):
                         disabled_providers.add(provider)
@@ -375,45 +345,16 @@ class MediaSearchService:
                 raise RuntimeError(last_error)
 
             if response.status_code >= 400:
+                body = response.text[:200]
+                if secret_to_redact:
+                    body = body.replace(secret_to_redact, "***")
                 raise RuntimeError(
-                    f"{provider} search failed (HTTP {response.status_code}): {response.text[:200]}"
+                    f"{provider} search failed (HTTP {response.status_code}): {body}"
                 )
 
             return response.json()
 
         raise RuntimeError(last_error or f"{provider} search failed.")
-
-    async def _search_pexels(
-        self,
-        client: httpx.AsyncClient,
-        semaphore: asyncio.Semaphore,
-        disabled_providers: set[MediaProvider],
-        api_key: str,
-        query: str,
-        keywords: list[str],
-        scene_duration: float,
-        video_format: VideoFormat,
-    ) -> list[MediaClip]:
-        payload = await self._request_with_retry(
-            client,
-            semaphore,
-            disabled_providers,
-            "pexels",
-            PEXELS_SEARCH_URL,
-            params={
-                "query": query,
-                "per_page": 10,
-                "orientation": PEXELS_ORIENTATIONS[video_format],
-            },
-            headers={"Authorization": api_key},
-        )
-        return _normalize_pexels_videos(
-            payload,
-            scene_duration=scene_duration,
-            query=query,
-            keywords=keywords,
-            video_format=video_format,
-        )
 
     async def _search_pixabay(
         self,
@@ -435,10 +376,11 @@ class MediaSearchService:
             params={
                 "key": api_key,
                 "q": query,
-                "per_page": 10,
+                "per_page": 12,
                 "video_type": "film",
                 "safesearch": "true",
             },
+            secret_to_redact=api_key,
         )
         return _normalize_pixabay_videos(
             payload,
@@ -448,150 +390,310 @@ class MediaSearchService:
             video_format=video_format,
         )
 
-    async def _query_providers_for_scene(
-        self,
-        client: httpx.AsyncClient,
-        semaphores: dict[MediaProvider, asyncio.Semaphore],
-        disabled_providers: set[MediaProvider],
-        pexels_key: str,
-        pixabay_key: str,
-        query: str,
-        photo_query: str,
-        keywords: list[str],
-        scene_duration: float,
-        video_format: VideoFormat,
-        prefers_real_photo: bool,
-        providers_used: set[MediaProvider],
-        warnings: list[str],
-    ) -> list[MediaClip]:
-        tasks: list[tuple[MediaProvider, Awaitable[list[MediaClip]]]] = []
-
-        if prefers_real_photo:
-            for provider_name, fn in (
-                ("wikipedia", search_wikipedia),
-                ("wikimedia", search_wikimedia),
-                ("nasa", search_nasa),
-                ("openverse", search_openverse),
-            ):
-                providers_used.add(provider_name)  # type: ignore[arg-type]
-                tasks.append(
-                    (
-                        provider_name,  # type: ignore[arg-type]
-                        fn(
-                            client,
-                            semaphores[provider_name],  # type: ignore[index]
-                            photo_query,
-                            self._sleep_fn,
-                            self._max_attempts,
-                        ),
-                    )
-                )
-
-        if pexels_key and "pexels" not in disabled_providers:
-            providers_used.add("pexels")
-            tasks.append(
-                (
-                    "pexels",
-                    self._search_pexels(
-                        client,
-                        semaphores["pexels"],
-                        disabled_providers,
-                        pexels_key,
-                        query,
-                        keywords,
-                        scene_duration,
-                        video_format,
-                    ),
-                )
-            )
-
-        if pixabay_key and "pixabay" not in disabled_providers:
-            providers_used.add("pixabay")
-            tasks.append(
-                (
-                    "pixabay",
-                    self._search_pixabay(
-                        client,
-                        semaphores["pixabay"],
-                        disabled_providers,
-                        pixabay_key,
-                        query,
-                        keywords,
-                        scene_duration,
-                        video_format,
-                    ),
-                )
-            )
-
-        if not tasks:
-            return []
-
-        results = await asyncio.gather(*(coro for _, coro in tasks), return_exceptions=True)
-        combined: list[MediaClip] = []
-        for (provider, _), outcome in zip(tasks, results):
-            if isinstance(outcome, ProviderAuthError):
-                disabled_providers.add(provider)
-                warnings.append(str(outcome))
-            elif isinstance(outcome, Exception):
-                warnings.append(f"{provider} search warning for query '{query}': {outcome}")
-            else:
-                combined.extend(outcome)
-        return combined
-
     async def search_scenes(
         self,
         scenes: list[PacedScene],
         visual_plans: dict[str, SceneVisualPlan],
         settings: GenerationSettings,
         stored_settings: StoredSettings,
+        *,
+        story_theme: Optional[str] = None,
+        router_session: Optional[LLMRouterSession] = None,
     ) -> MediaSearchBatchResult:
-        """Query stock & public-photo providers in parallel, judge candidates, and assign hook-first."""
-        pexels_key = (stored_settings.pexels_api_key or "").strip()
+        """Query Coverr, Pixabay, and archival photo providers with caching, judging, and fallback pass."""
+        coverr_key = (stored_settings.coverr_api_key or "").strip()
         pixabay_key = (stored_settings.pixabay_api_key or "").strip()
-        scoring_mode: VisualScoringMode = (
-            stored_settings.visual_scoring_mode or self._default_visual_scoring_mode
-        )
-        any_real_photo_scene = any(
+        smithsonian_key = (stored_settings.smithsonian_api_key or "").strip()
+        europeana_key = (stored_settings.europeana_api_key or "").strip()
+        enable_real_photos = bool(stored_settings.enable_real_photos)
+
+        scoring_mode: VisualScoringMode
+        if stored_settings.visual_scoring_mode is not None:
+            scoring_mode = stored_settings.visual_scoring_mode
+        elif (
+            stored_settings.ai_clip_verification
+            and router_session is not None
+            and router_session.has_usable_vision_slots()
+        ):
+            scoring_mode = "gemini_vision"
+        else:
+            scoring_mode = self._default_visual_scoring_mode
+
+        any_real_photo_scene = enable_real_photos and any(
             visual_plans[scene.id].prefers_real_photo for scene in scenes
         )
+        has_any_archive_key = enable_real_photos and bool(smithsonian_key or europeana_key)
 
-        if not pexels_key and not pixabay_key and not any_real_photo_scene:
+        if not coverr_key and not pixabay_key and not any_real_photo_scene and not has_any_archive_key:
             return MediaSearchBatchResult(
                 matches_by_scene_id={
                     scene.id: SceneMediaMatch(
                         selected_clip=None,
                         alternates=[],
                         needs_review=True,
+                        review_reason="No stock media keys configured; scenes require manual review.",
                     )
                     for scene in scenes
                 },
                 providers_queried=[],
                 visual_scoring_mode=scoring_mode,
                 warnings=[
-                    "Neither Pexels nor Pixabay API key is configured; scenes marked needs_review=true."
+                    "No Coverr or Pixabay API key is configured; scenes marked needs_review=true."
                 ],
             )
 
         warnings: list[str] = []
-        if not pexels_key and not pixabay_key and any_real_photo_scene:
+        if not coverr_key and not pixabay_key and (any_real_photo_scene or has_any_archive_key):
             warnings.append(
-                "Neither Pexels nor Pixabay API key is configured; querying public real-photo providers only."
+                "Neither Coverr nor Pixabay API key is configured; querying real-photo archive providers only."
             )
 
         disabled_providers: set[MediaProvider] = set()
         providers_used: set[MediaProvider] = set()
         all_providers: tuple[MediaProvider, ...] = (
-            "pexels",
+            "coverr",
             "pixabay",
             "openverse",
             "wikimedia",
             "wikipedia",
             "nasa",
+            "smithsonian",
+            "europeana",
         )
         semaphores: dict[MediaProvider, asyncio.Semaphore] = {
             provider: asyncio.Semaphore(self._max_concurrency)
             for provider in all_providers
         }
+        # In-flight per-job query cache keyed by (provider, normalized_query, extra_key)
+        query_cache: dict[tuple[MediaProvider, str, str], asyncio.Future[list[MediaClip]]] = {}
+
+        async def _cached_call(
+            provider: MediaProvider,
+            cache_query: str,
+            extra_key: str,
+            coro_factory: Callable[[], Awaitable[list[MediaClip]]],
+        ) -> list[MediaClip]:
+            key = (provider, cache_query.strip().lower(), extra_key)
+            existing = query_cache.get(key)
+            if existing is not None:
+                return await existing
+
+            task = asyncio.ensure_future(coro_factory())
+            query_cache[key] = task
+            return await task
+
+        async def _query_providers_for_query(
+            client: httpx.AsyncClient,
+            *,
+            stock_query: str,
+            photo_query: str,
+            spoken_line: str,
+            keywords: list[str],
+            scene_duration: float,
+            prefers_real_photo: bool,
+        ) -> list[MediaClip]:
+            tasks: list[tuple[MediaProvider, Awaitable[list[MediaClip]]]] = []
+
+            if enable_real_photos and (prefers_real_photo or (not coverr_key and not pixabay_key)):
+                for provider_name, fn in (
+                    ("wikipedia", search_wikipedia),
+                    ("wikimedia", search_wikimedia),
+                    ("openverse", search_openverse),
+                ):
+                    providers_used.add(provider_name)  # type: ignore[arg-type]
+                    if provider_name == "openverse":
+                        tasks.append(
+                            (
+                                "openverse",
+                                _cached_call(
+                                    "openverse",
+                                    photo_query,
+                                    settings.format,
+                                    lambda q=photo_query: search_openverse(
+                                        client,
+                                        semaphores["openverse"],
+                                        q,
+                                        self._sleep_fn,
+                                        self._max_attempts,
+                                        video_format=settings.format,
+                                    ),
+                                ),
+                            )
+                        )
+                    else:
+                        tasks.append(
+                            (
+                                provider_name,  # type: ignore[arg-type]
+                                _cached_call(
+                                    provider_name,  # type: ignore[arg-type]
+                                    photo_query,
+                                    "",
+                                    lambda q=photo_query, p=provider_name, func=fn: func(
+                                        client,
+                                        semaphores[p],  # type: ignore[index]
+                                        q,
+                                        self._sleep_fn,
+                                        self._max_attempts,
+                                    ),
+                                ),
+                            )
+                        )
+
+                if prefers_real_photo:
+                    providers_used.add("nasa")
+                    tasks.append(
+                        (
+                            "nasa",
+                            _cached_call(
+                                "nasa",
+                                photo_query,
+                                "",
+                                lambda q=photo_query, line=spoken_line: search_nasa(
+                                    client,
+                                    semaphores["nasa"],
+                                    q,
+                                    self._sleep_fn,
+                                    self._max_attempts,
+                                    spoken_line=line,
+                                ),
+                            ),
+                        )
+                    )
+
+                if smithsonian_key and "smithsonian" not in disabled_providers:
+                    providers_used.add("smithsonian")
+                    tasks.append(
+                        (
+                            "smithsonian",
+                            _cached_call(
+                                "smithsonian",
+                                photo_query,
+                                "",
+                                lambda q=photo_query: search_smithsonian(
+                                    client,
+                                    semaphores["smithsonian"],
+                                    smithsonian_key,
+                                    q,
+                                    self._sleep_fn,
+                                    self._max_attempts,
+                                ),
+                            ),
+                        )
+                    )
+
+                if europeana_key and "europeana" not in disabled_providers:
+                    providers_used.add("europeana")
+                    tasks.append(
+                        (
+                            "europeana",
+                            _cached_call(
+                                "europeana",
+                                photo_query,
+                                "",
+                                lambda q=photo_query: search_europeana(
+                                    client,
+                                    semaphores["europeana"],
+                                    europeana_key,
+                                    q,
+                                    self._sleep_fn,
+                                    self._max_attempts,
+                                ),
+                            ),
+                        )
+                    )
+
+            # Distribute stock search & conserve Pixabay quota: query Coverr first; query Pixabay if needed.
+            collected: list[MediaClip] = []
+            if coverr_key and "coverr" not in disabled_providers:
+                providers_used.add("coverr")
+                tasks.append(
+                    (
+                        "coverr",
+                        _cached_call(
+                            "coverr",
+                            stock_query,
+                            settings.format,
+                            lambda q=stock_query: search_coverr(
+                                client,
+                                semaphores["coverr"],
+                                coverr_key,
+                                q,
+                                settings.format,
+                                self._sleep_fn,
+                                self._max_attempts,
+                                disabled_providers=disabled_providers,
+                            ),
+                        ),
+                    )
+                )
+
+            if tasks:
+                results = await asyncio.gather(*(coro for _, coro in tasks), return_exceptions=True)
+                for (provider, _), outcome in zip(tasks, results):
+                    if isinstance(outcome, CoverrQuotaExceededError):
+                        disabled_providers.add("coverr")
+                        warnings.append(str(outcome))
+                    elif isinstance(outcome, ProviderAuthError):
+                        disabled_providers.add(provider)
+                        warnings.append(str(outcome))
+                    elif isinstance(outcome, httpx.HTTPStatusError) and outcome.response.status_code in (401, 403):
+                        disabled_providers.add(provider)
+                        warnings.append(f"{provider} rejected API key (HTTP {outcome.response.status_code}).")
+                    elif isinstance(outcome, Exception):
+                        warnings.append(f"{provider} search warning for query '{stock_query}': {outcome}")
+                    else:
+                        collected.extend(outcome)
+
+            qualifying_so_far = [
+                clip
+                for clip in collected
+                if _clip_meets_quality_floor(
+                    clip,
+                    video_format=settings.format,
+                    scene_duration=scene_duration,
+                )
+            ]
+
+            # Conserve Pixabay quota: skip Pixabay when Coverr/archives already produced >= 1 + MIN_ALTERNATES_PER_SCENE qualifying clips.
+            should_query_pixabay = (
+                bool(pixabay_key)
+                and "pixabay" not in disabled_providers
+                and len(qualifying_so_far) < 1 + MIN_ALTERNATES_PER_SCENE
+            )
+            if should_query_pixabay:
+                providers_used.add("pixabay")
+                try:
+                    pixabay_clips = await _cached_call(
+                        "pixabay",
+                        stock_query,
+                        f"{settings.format}:{round(scene_duration, 1)}",
+                        lambda q=stock_query, kw=keywords, dur=scene_duration: self._search_pixabay(
+                            client,
+                            semaphores["pixabay"],
+                            disabled_providers,
+                            pixabay_key,
+                            q,
+                            kw,
+                            dur,
+                            settings.format,
+                        ),
+                    )
+                    collected.extend(pixabay_clips)
+                except ProviderAuthError as exc:
+                    disabled_providers.add("pixabay")
+                    warnings.append(str(exc))
+                except Exception as exc:
+                    warnings.append(f"pixabay search warning for query '{stock_query}': {exc}")
+
+            return [
+                clip
+                for clip in collected
+                if _clip_meets_quality_floor(
+                    clip,
+                    video_format=settings.format,
+                    scene_duration=scene_duration,
+                )
+            ]
 
         async def _gather_for_scene(
             client: httpx.AsyncClient,
@@ -599,20 +701,14 @@ class MediaSearchService:
         ) -> tuple[str, list[MediaClip]]:
             plan = visual_plans[scene.id]
             photo_query = (plan.entity_focus or plan.visual_query).strip()
-            clips = await self._query_providers_for_scene(
+            clips = await _query_providers_for_query(
                 client,
-                semaphores,
-                disabled_providers,
-                pexels_key,
-                pixabay_key,
-                plan.visual_query,
-                photo_query,
-                plan.visual_keywords,
-                scene.duration_sec,
-                settings.format,
-                plan.prefers_real_photo,
-                providers_used,
-                warnings,
+                stock_query=plan.visual_query,
+                photo_query=photo_query,
+                spoken_line=scene.spoken_line,
+                keywords=plan.visual_keywords,
+                scene_duration=scene.duration_sec,
+                prefers_real_photo=plan.prefers_real_photo,
             )
 
             unique_by_id: dict[str, MediaClip] = {}
@@ -624,20 +720,14 @@ class MediaSearchService:
             if len(unique_by_id) < 1 + MIN_ALTERNATES_PER_SCENE and plan.visual_keywords:
                 broad_query = " ".join(plan.visual_keywords[:2]).strip()
                 if broad_query and broad_query.lower() != plan.visual_query.lower():
-                    extra_clips = await self._query_providers_for_scene(
+                    extra_clips = await _query_providers_for_query(
                         client,
-                        semaphores,
-                        disabled_providers,
-                        pexels_key,
-                        pixabay_key,
-                        broad_query,
-                        broad_query,
-                        plan.visual_keywords,
-                        scene.duration_sec,
-                        settings.format,
-                        plan.prefers_real_photo,
-                        providers_used,
-                        warnings,
+                        stock_query=broad_query,
+                        photo_query=broad_query,
+                        spoken_line=scene.spoken_line,
+                        keywords=plan.visual_keywords,
+                        scene_duration=scene.duration_sec,
+                        prefers_real_photo=plan.prefers_real_photo,
                     )
                     for clip in extra_clips:
                         existing = unique_by_id.get(clip.id)
@@ -646,25 +736,94 @@ class MediaSearchService:
 
             return scene.id, list(unique_by_id.values())
 
-        if self._http_client is not None:
+        async def _execute_searches(client: httpx.AsyncClient) -> dict[str, list[MediaClip]]:
             gathered = await asyncio.gather(
-                *(_gather_for_scene(self._http_client, scene) for scene in scenes)
+                *(_gather_for_scene(client, scene) for scene in scenes)
             )
-        else:
-            async with httpx.AsyncClient(timeout=20.0) as managed_client:
-                gathered = await asyncio.gather(
-                    *(_gather_for_scene(managed_client, scene) for scene in scenes)
-                )
+            pools = {scene_id: clips for scene_id, clips in gathered}
 
-        raw_pools = {scene_id: clips for scene_id, clips in gathered}
-        judging_result = await self._visual_judge.score_candidates(
-            mode=scoring_mode,
-            scenes=scenes,
-            visual_plans=visual_plans,
-            pools_by_scene_id=raw_pools,
-            video_format=settings.format,
-        )
-        warnings.extend(judging_result.warnings)
+            judging_result = await self._visual_judge.score_candidates(
+                mode=scoring_mode,
+                scenes=scenes,
+                visual_plans=visual_plans,
+                pools_by_scene_id=pools,
+                video_format=settings.format,
+                story_theme=story_theme,
+                router_session=router_session,
+            )
+            warnings.extend(judging_result.warnings)
+            judged_pools = dict(judging_result.pools_by_scene_id)
+            effective_scoring_mode = judging_result.effective_mode
+
+            # Second-pass thematic fallback for scenes whose top score falls below LOW_MATCH_SCORE_THRESHOLD.
+            second_pass_scenes: list[PacedScene] = []
+            for scene in scenes:
+                pool = judged_pools.get(scene.id, [])
+                top_score = pool[0].match_score if pool else 0.0
+                plan = visual_plans[scene.id]
+                fallback_q = (plan.fallback_query or "").strip()
+                if top_score < LOW_MATCH_SCORE_THRESHOLD and fallback_q and fallback_q.lower() != plan.visual_query.lower():
+                    second_pass_scenes.append(scene)
+
+            if second_pass_scenes:
+                async def _fallback_for_scene(scene: PacedScene) -> tuple[str, list[MediaClip]]:
+                    plan = visual_plans[scene.id]
+                    fb_query = plan.fallback_query.strip()
+                    fb_clips = await _query_providers_for_query(
+                        client,
+                        stock_query=fb_query,
+                        photo_query=fb_query,
+                        spoken_line=scene.spoken_line,
+                        keywords=plan.visual_keywords,
+                        scene_duration=scene.duration_sec,
+                        prefers_real_photo=plan.prefers_real_photo,
+                    )
+                    existing_ids = {c.id for c in judged_pools.get(scene.id, [])}
+                    fresh = [c for c in fb_clips if c.id not in existing_ids]
+                    return scene.id, fresh
+
+                fb_gathered = await asyncio.gather(
+                    *(_fallback_for_scene(scene) for scene in second_pass_scenes)
+                )
+                fb_new_pools = {sid: clips for sid, clips in fb_gathered if clips}
+                if fb_new_pools:
+                    fb_judging = await self._visual_judge.score_candidates(
+                        mode=effective_scoring_mode,
+                        scenes=[s for s in second_pass_scenes if s.id in fb_new_pools],
+                        visual_plans=visual_plans,
+                        pools_by_scene_id=fb_new_pools,
+                        video_format=settings.format,
+                        story_theme=story_theme,
+                        router_session=router_session,
+                    )
+                    warnings.extend(fb_judging.warnings)
+                    for sid, new_scored in fb_judging.pools_by_scene_id.items():
+                        merged = {c.id: c for c in judged_pools.get(sid, [])}
+                        for clip in new_scored:
+                            prev = merged.get(clip.id)
+                            if prev is None or clip.match_score > prev.match_score:
+                                merged[clip.id] = clip
+                        judged_pools[sid] = sorted(
+                            merged.values(),
+                            key=lambda c: (c.match_score, c.id),
+                            reverse=True,
+                        )
+
+            self._last_effective_scoring_mode = effective_scoring_mode
+            return judged_pools
+
+        self._last_effective_scoring_mode: VisualScoringMode = scoring_mode
+        if self._http_client is not None:
+            judged_pools = await _execute_searches(self._http_client)
+        else:
+            async with httpx.AsyncClient(
+                timeout=20.0,
+                follow_redirects=True,
+                headers={"User-Agent": FOXET_USER_AGENT},
+            ) as managed_client:
+                judged_pools = await _execute_searches(managed_client)
+
+        effective_mode = self._last_effective_scoring_mode
 
         # Priority assignment: hook scenes (is_hook=True) get first pick, then real-photo scenes, then others.
         prioritized_scenes = sorted(
@@ -682,7 +841,7 @@ class MediaSearchService:
 
         for scene in prioritized_scenes:
             plan = visual_plans[scene.id]
-            pool = judging_result.pools_by_scene_id.get(scene.id, [])
+            pool = judged_pools.get(scene.id, [])
 
             if plan.prefers_real_photo:
                 ordered_pool = sorted(
@@ -694,16 +853,23 @@ class MediaSearchService:
                 ordered_pool = pool
 
             selected_clip: Optional[MediaClip] = None
-            for candidate in ordered_pool:
-                asset_key = _canonical_asset_key(candidate)
-                if (
-                    candidate.id not in used_selected_ids
-                    and asset_key not in used_asset_keys
-                ):
-                    selected_clip = candidate
-                    used_selected_ids.add(candidate.id)
-                    used_asset_keys.add(asset_key)
-                    break
+            below_threshold_only = bool(ordered_pool) and all(
+                c.match_score < LOW_MATCH_SCORE_THRESHOLD for c in ordered_pool
+            )
+
+            if not below_threshold_only:
+                for candidate in ordered_pool:
+                    if candidate.match_score < LOW_MATCH_SCORE_THRESHOLD:
+                        continue
+                    asset_key = _canonical_asset_key(candidate)
+                    if (
+                        candidate.id not in used_selected_ids
+                        and asset_key not in used_asset_keys
+                    ):
+                        selected_clip = candidate
+                        used_selected_ids.add(candidate.id)
+                        used_asset_keys.add(asset_key)
+                        break
 
             remaining = [
                 candidate
@@ -722,18 +888,27 @@ class MediaSearchService:
             )
             alternates = remaining_sorted[: max(MIN_ALTERNATES_PER_SCENE, 5)]
 
+            review_reason: Optional[str] = None
             if selected_clip is None:
-                warnings.append(
-                    f"No unique stock clip found for {scene.id}; scene flagged needs_review=true."
-                )
+                if below_threshold_only:
+                    review_reason = (
+                        f"All {len(ordered_pool)} candidate(s) scored below visual relevance threshold "
+                        f"({LOW_MATCH_SCORE_THRESHOLD:.2f}) even after fallback query '{plan.fallback_query}'."
+                    )
+                else:
+                    review_reason = (
+                        f"No unique qualifying HD stock clip found for '{plan.visual_query}'."
+                    )
+                warnings.append(f"{scene.id}: {review_reason}")
                 needs_review = True
             else:
-                needs_review = selected_clip.match_score < LOW_MATCH_SCORE_THRESHOLD
+                needs_review = False
 
             matches_by_scene_id[scene.id] = SceneMediaMatch(
                 selected_clip=selected_clip,
                 alternates=alternates,
                 needs_review=needs_review,
+                review_reason=review_reason,
             )
 
         ordered_providers: list[MediaProvider] = [
@@ -742,6 +917,6 @@ class MediaSearchService:
         return MediaSearchBatchResult(
             matches_by_scene_id=matches_by_scene_id,
             providers_queried=ordered_providers,
-            visual_scoring_mode=judging_result.effective_mode,
+            visual_scoring_mode=effective_mode,
             warnings=list(dict.fromkeys(warnings)),
         )

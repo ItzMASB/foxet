@@ -19,8 +19,10 @@ function jsonResponse(body: unknown, status = 200): Response {
 
 const DEFAULT_SETTINGS: SettingsResponse = {
   keys: {
-    pexels: { configured: true, masked: "••••••••1234" },
+    coverr: { configured: true, masked: "••••••••1234" },
     pixabay: { configured: false, masked: null },
+    smithsonian: { configured: false, masked: null },
+    europeana: { configured: false, masked: null },
     gemini: { configured: false, masked: null },
   },
   gemini_model: "gemini-3.5-flash-lite",
@@ -64,7 +66,7 @@ const SAMPLE_RECENT: ProjectSummary = {
 };
 
 const SAMPLE_TIMELINE: Timeline = {
-  schema_version: "1.1.0",
+  schema_version: "1.2.0",
   project: {
     id: "proj_recent_1",
     name: "Previous Demo",

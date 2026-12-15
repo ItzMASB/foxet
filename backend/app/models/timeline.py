@@ -13,17 +13,20 @@ VideoFormat = Literal["16:9", "9:16", "1:1"]
 PaceMode = Literal["relaxed", "balanced", "dynamic"]
 HookMode = Literal["punchy_30s", "normal"]
 MediaProvider = Literal[
-    "pexels",
+    "coverr",
     "pixabay",
     "openverse",
     "wikimedia",
     "wikipedia",
     "nasa",
+    "smithsonian",
+    "europeana",
+    "pexels",
 ]
 MediaType = Literal["video", "image"]
 VisualQuerySource = Literal["gemini", "fallback"]
 StoryEngine = Literal["gemini", "local_fallback"]
-VisualScoringMode = Literal["full", "lite"]
+VisualScoringMode = Literal["gemini_vision", "full", "lite"]
 
 
 class TimedWord(BaseModel):
@@ -132,11 +135,13 @@ class Scene(BaseModel):
     visual_keywords: list[str] = Field(default_factory=list)
     prefers_real_photo: bool = False
     entity_focus: Optional[str] = None
+    fallback_query: Optional[str] = None
     selected_clip: Optional[MediaClip] = None
     alternates: list[MediaClip] = Field(default_factory=list)
     match_score: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     source_attribution: Optional[SourceAttribution] = None
     needs_review: bool = False
+    review_reason: Optional[str] = None
 
     @model_validator(mode="after")
     def validate_scene_invariants(self) -> Scene:
@@ -231,6 +236,7 @@ class TimelineMetadata(BaseModel):
     whisper_model: str = Field(..., min_length=1)
     story_engine: StoryEngine
     gemini_model: Optional[str] = None
+    story_theme: Optional[str] = None
     visual_scoring_mode: VisualScoringMode = "lite"
     providers_queried: list[MediaProvider] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
@@ -241,7 +247,7 @@ class Timeline(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    schema_version: Literal["1.1.0"] = TIMELINE_SCHEMA_VERSION
+    schema_version: Literal["1.2.0"] = TIMELINE_SCHEMA_VERSION
     project: ProjectInfo
     settings: GenerationSettings
     scenes: list[Scene]

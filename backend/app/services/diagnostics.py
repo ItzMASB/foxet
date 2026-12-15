@@ -23,7 +23,7 @@ from app.storage.project_store import ProjectStore
 from app.storage.settings_store import SettingsStore
 
 _URL_SECRET_RE = re.compile(
-    r"([?&](?:key|api_key|apikey|token|access_token)=)[^&\s\"']+",
+    r"([?&](?:key|api_key|apikey|wskey|token|access_token)=)[^&\s\"']+",
     re.IGNORECASE,
 )
 _HEADER_SECRET_RE = re.compile(
@@ -33,22 +33,16 @@ _HEADER_SECRET_RE = re.compile(
 
 
 def scrub_secrets(text: str, stored: StoredSettings) -> str:
-    """Remove any stored API keys and generic URL/header secrets from diagnostics text."""
+    """Remove all stored media and AI API keys and URL/header secrets from diagnostics text."""
     if not text:
         return text
 
     cleaned = text
-    for raw_secret in (
-        stored.pexels_api_key,
-        stored.pixabay_api_key,
-        stored.gemini_api_key,
-    ):
-        if raw_secret and raw_secret.strip():
-            secret = raw_secret.strip()
-            cleaned = cleaned.replace(secret, "[REDACTED]")
-            encoded = quote(secret, safe="")
-            if encoded != secret:
-                cleaned = cleaned.replace(encoded, "[REDACTED]")
+    for secret in stored.all_secret_values():
+        cleaned = cleaned.replace(secret, "[REDACTED]")
+        encoded = quote(secret, safe="")
+        if encoded != secret:
+            cleaned = cleaned.replace(encoded, "[REDACTED]")
 
     cleaned = _URL_SECRET_RE.sub(r"\1[REDACTED]", cleaned)
     cleaned = _HEADER_SECRET_RE.sub(r"\1[REDACTED]", cleaned)
@@ -89,12 +83,34 @@ async def build_sanitized_diagnostics(
         ffmpeg.available_h264_encoders,
     )
 
-    effective_gemini = stored.gemini_model or config.gemini_model
+    primary_gemini = stored.primary_gemini_slot()
+    effective_gemini = (primary_gemini.model if primary_gemini else None) or config.gemini_model
     effective_visual = stored.visual_scoring_mode or config.visual_scoring_mode
+    configured_ai_slots = sum(
+        1
+        for slot in stored.ai_providers
+        if slot.enabled
+        and (
+            (slot.provider == "ollama" and bool((slot.base_url or "").strip()))
+            or bool(slot.api_key and slot.api_key.strip())
+        )
+    )
+    gemini_configured = any(
+        slot.provider == "gemini" and bool(slot.api_key and slot.api_key.strip())
+        for slot in stored.ai_providers
+    )
+
     settings_summary = DiagnosticsSettingsSummary(
-        pexels_configured=bool(stored.pexels_api_key and stored.pexels_api_key.strip()),
+        coverr_configured=bool(stored.coverr_api_key and stored.coverr_api_key.strip()),
         pixabay_configured=bool(stored.pixabay_api_key and stored.pixabay_api_key.strip()),
-        gemini_configured=bool(stored.gemini_api_key and stored.gemini_api_key.strip()),
+        smithsonian_configured=bool(
+            stored.smithsonian_api_key and stored.smithsonian_api_key.strip()
+        ),
+        europeana_configured=bool(stored.europeana_api_key and stored.europeana_api_key.strip()),
+        gemini_configured=gemini_configured,
+        ai_providers_configured=configured_ai_slots,
+        enable_real_photos=stored.enable_real_photos,
+        ai_clip_verification=stored.ai_clip_verification,
         gemini_model=effective_gemini,
         visual_scoring_mode=effective_visual,  # type: ignore[arg-type]
     )
@@ -147,9 +163,14 @@ async def build_sanitized_diagnostics(
         f"  Diagnostics: {scrub_secrets(ffmpeg.diagnostics, stored)}",
         "",
         "Settings (keys redacted):",
-        f"  Pexels configured: {settings_summary.pexels_configured}",
+        f"  Coverr configured: {settings_summary.coverr_configured}",
         f"  Pixabay configured: {settings_summary.pixabay_configured}",
+        f"  Smithsonian configured: {settings_summary.smithsonian_configured}",
+        f"  Europeana configured: {settings_summary.europeana_configured}",
         f"  Gemini configured: {settings_summary.gemini_configured}",
+        f"  Active AI slots configured: {settings_summary.ai_providers_configured}",
+        f"  Real photos enabled: {settings_summary.enable_real_photos}",
+        f"  AI clip verification: {settings_summary.ai_clip_verification}",
         f"  Gemini model: {settings_summary.gemini_model}",
         f"  Visual scoring mode: {settings_summary.visual_scoring_mode}",
         "",

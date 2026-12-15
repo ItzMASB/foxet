@@ -12,7 +12,7 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 function makeClip(
-  provider: "pexels" | "pixabay" | "wikimedia",
+  provider: "coverr" | "pixabay" | "wikimedia",
   id: string,
   score: number,
   mediaType: "video" | "image" = "video"
@@ -40,17 +40,17 @@ function makeClip(
       creator_name: `Creator ${id}`,
       creator_url: null,
       source_url: `https://example.com/item/${id}`,
-      license: provider === "pexels" ? "Pexels License" : "CC-BY 4.0",
+      license: provider === "coverr" ? "Coverr License" : "CC-BY 4.0",
     },
   };
 }
 
 function makeTimeline(): Timeline {
-  const primary = makeClip("pexels", "101", 0.72, "video");
+  const primary = makeClip("coverr", "101", 0.72, "video");
   const alt = makeClip("pixabay", "202", 0.91, "video");
   const photo = makeClip("wikimedia", "303", 0.89, "image");
   return {
-    schema_version: "1.1.0",
+    schema_version: "1.2.0",
     project: {
       id: "proj_ed_1",
       name: "Editor Demo",
@@ -105,10 +105,11 @@ function makeTimeline(): Timeline {
     metadata: {
       job_id: "job_ed_1",
       whisper_model: "base",
+      story_theme: "spaceflight history",
       story_engine: "gemini",
       gemini_model: "gemini-3.5-flash-lite",
       visual_scoring_mode: "lite",
-      providers_queried: ["pexels", "pixabay", "wikimedia"],
+      providers_queried: ["coverr", "pixabay", "wikimedia"],
       warnings: [],
     },
   };
@@ -322,5 +323,31 @@ describe("EditorScreen swap, auto-save before Export, cancel, and Build ZIP", ()
 
     await user.click(await screen.findByRole("button", { name: "Cancel" }));
     expect(await screen.findByText(/cancelled/i)).toBeInTheDocument();
+  });
+
+  it("renders scenes with selected_clip=null, needs_review=true, and review_reason cleanly without crashing", () => {
+    const emptyClipTimeline = makeTimeline();
+    emptyClipTimeline.scenes[0] = {
+      ...emptyClipTimeline.scenes[0],
+      selected_clip: null,
+      match_score: null,
+      source_attribution: null,
+      needs_review: true,
+      review_reason: "All 3 candidate(s) scored below visual relevance threshold (0.45).",
+    };
+
+    render(
+      <EditorScreen
+        timeline={emptyClipTimeline}
+        onTimelineUpdated={vi.fn()}
+        onNotify={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText("NO MATCH")).toBeInTheDocument();
+    expect(screen.getByText("No matching clip selected for this scene")).toBeInTheDocument();
+    expect(
+      screen.getByText(/All 3 candidate\(s\) scored below visual relevance threshold/i)
+    ).toBeInTheDocument();
   });
 });

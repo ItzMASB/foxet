@@ -389,19 +389,22 @@ def test_real_ffmpeg_export_end_to_end_clips_srt_fcpxml_credits_and_explicit_zip
         assert final_export["zip_path"] is None
 
         out_dir = Path(final_export["output_dir"])
-        assert sorted(p.name for p in out_dir.iterdir()) == [
-            "001.mp4",
-            "002.mp4",
+        exported_rel_paths = sorted(
+            p.relative_to(out_dir).as_posix() for p in out_dir.rglob("*") if p.is_file()
+        )
+        assert exported_rel_paths == [
             "CREDITS.txt",
+            "audio/narration.wav",
             "captions.srt",
-            "narration.wav",
+            "clips/001.mp4",
+            "clips/002.mp4",
             "timeline.fcpxml",
         ]
         assert not list(out_dir.parent.glob("*.zip"))
 
-        # Verify actual MP4 outputs with real ffprobe.
-        for clip_name in ("001.mp4", "002.mp4"):
-            codec, width, height, duration = _ffprobe_stream_info(out_dir / clip_name)
+        # Verify actual MP4 outputs inside clips/ with real ffprobe.
+        for clip_rel in ("clips/001.mp4", "clips/002.mp4"):
+            codec, width, height, duration = _ffprobe_stream_info(out_dir / clip_rel)
             assert codec == "h264"
             assert (width, height) == (expected_w, expected_h)
             assert abs(duration - 1.2) <= 0.15
@@ -412,11 +415,15 @@ def test_real_ffmpeg_export_end_to_end_clips_srt_fcpxml_credits_and_explicit_zip
         assert "Second animated real photo." in srt_text
         assert "-->" in srt_text
 
-        # Verify FCPXML structure.
+        # Verify FCPXML structure references subfolder paths ./clips/... and ./audio/...
         fcpxml_root = ET.fromstring((out_dir / "timeline.fcpxml").read_text(encoding="utf-8"))
         assert fcpxml_root.tag == "fcpxml"
         asset_clips = fcpxml_root.findall(".//spine/asset-clip")
         assert len(asset_clips) == 2
+        media_srcs = {
+            el.attrib.get("src") for el in fcpxml_root.findall(".//resources/asset/media-rep")
+        }
+        assert media_srcs == {"./audio/narration.wav", "./clips/001.mp4", "./clips/002.mp4"}
 
         # Verify CREDITS.txt.
         credits_text = (out_dir / "CREDITS.txt").read_text(encoding="utf-8")
@@ -425,7 +432,7 @@ def test_real_ffmpeg_export_end_to_end_clips_srt_fcpxml_credits_and_explicit_zip
         assert "Synth Photo Author" in credits_text
         assert "CC-BY 4.0" in credits_text
 
-        # Explicit ZIP build request creates the archive cleanly.
+        # Explicit ZIP build request preserves subfolder structure cleanly.
         zip_resp = client.post(f"/api/exports/{export_id}/zip")
         assert zip_resp.status_code == 200
         zip_data = zip_resp.json()
@@ -434,11 +441,11 @@ def test_real_ffmpeg_export_end_to_end_clips_srt_fcpxml_credits_and_explicit_zip
         assert zip_path.exists()
         with zipfile.ZipFile(zip_path, "r") as zf:
             assert set(zf.namelist()) == {
-                "001.mp4",
-                "002.mp4",
+                "clips/001.mp4",
+                "clips/002.mp4",
+                "audio/narration.wav",
                 "CREDITS.txt",
                 "captions.srt",
-                "narration.wav",
                 "timeline.fcpxml",
             }
 

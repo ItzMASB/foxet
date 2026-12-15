@@ -1,4 +1,4 @@
-"""Asynchronous export orchestrator with concurrency locking, failover, cancellation, and explicit ZIP build."""
+"""Asynchronous export orchestrator with Coverr URL refresh, concurrency locking, CapCut subfolder layout, and explicit ZIP build."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from app.models.exports import (
     ExportZipResponse,
     FFmpegHealthReport,
 )
-from app.models.timeline import Timeline
+from app.models.timeline import MediaClip, Timeline
 from app.services.export_artifacts import (
     write_captions_srt,
     write_credits_txt,
@@ -40,6 +40,7 @@ from app.services.media_cutter import (
     target_dimensions,
 )
 from app.storage.project_store import ProjectStore
+from app.storage.settings_store import SettingsStore
 
 
 class ExportConflictError(RuntimeError):
@@ -67,12 +68,14 @@ class ExportManager:
         *,
         config: AppConfig,
         project_store: ProjectStore,
+        settings_store: Optional[SettingsStore] = None,
         http_client: Optional[httpx.AsyncClient] = None,
         probe_fn: Optional[Callable[[], FFmpegHealthReport]] = None,
         benchmark_fn: Optional[Callable[[AppConfig, FFmpegHealthReport], EncoderBenchmarkResult]] = None,
     ) -> None:
         self._config = config
         self._project_store = project_store
+        self._settings_store = settings_store
         self._http_client = http_client
         self._probe_fn = probe_fn or probe_ffmpeg_health
         self._benchmark_fn = benchmark_fn or benchmark_h264_encoders
@@ -183,7 +186,7 @@ class ExportManager:
         return status
 
     def build_zip(self, export_id: str) -> ExportZipResponse:
-        """Build a ZIP archive of the completed export folder strictly on explicit request."""
+        """Build a ZIP archive preserving clips/, audio/, and root artifacts on explicit request."""
         status = self._project_store.load_export_status(export_id)
         if status is None:
             raise FileNotFoundError(f"Export '{export_id}' not found.")
@@ -208,9 +211,8 @@ class ExportManager:
         tmp_path = Path(tmp_name)
         try:
             with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-                for file_path in sorted(output_dir.iterdir()):
-                    if file_path.is_file():
-                        archive.write(file_path, arcname=file_path.name)
+                for file_path in sorted(p for p in output_dir.rglob("*") if p.is_file()):
+                    archive.write(file_path, arcname=file_path.relative_to(output_dir).as_posix())
             os.replace(tmp_path, zip_path)
         finally:
             if tmp_path.exists():
@@ -243,8 +245,12 @@ class ExportManager:
 
         cancel_event = self._cancel_events.get(export_id)
         output_dir = self._project_store.export_output_dir(export_id)
+        clips_dir = output_dir / "clips"
+        audio_dir = output_dir / "audio"
         work_dir = self._project_store.export_dir(export_id) / "work"
         output_dir.mkdir(parents=True, exist_ok=True)
+        clips_dir.mkdir(parents=True, exist_ok=True)
+        audio_dir.mkdir(parents=True, exist_ok=True)
         work_dir.mkdir(parents=True, exist_ok=True)
 
         def _register_proc(proc: Optional[asyncio.subprocess.Process]) -> None:
@@ -278,6 +284,12 @@ class ExportManager:
             benchmark = await asyncio.to_thread(self._benchmark_fn, self._config, health)
             encoder_session = EncoderSession(benchmark.ranked_encoders)
 
+            coverr_api_key = (
+                (self._settings_store.load().coverr_api_key or "").strip()
+                if self._settings_store is not None
+                else ""
+            )
+
             status.status = "running"
             status.encoder_rankings = encoder_session.ranked_encoders
             status.active_encoder = encoder_session.candidates_for_clip()[0]
@@ -287,6 +299,7 @@ class ExportManager:
             self._project_store.save_export_status(status)
 
             clip_filenames: list[str] = []
+            used_clips_by_scene_id: dict[str, Optional[MediaClip]] = {}
             filler_scene_ids: set[str] = set()
             attempted_real_clips = sum(
                 1 for scene in timeline.scenes if scene.selected_clip is not None
@@ -300,8 +313,8 @@ class ExportManager:
                     _mark_cancelled()
                     return
 
-                clip_name = f"{idx + 1:03d}.mp4"
-                clip_out_path = output_dir / clip_name
+                clip_rel_path = f"clips/{idx + 1:03d}.mp4"
+                clip_out_path = clips_dir / f"{idx + 1:03d}.mp4"
                 status.current_scene_id = scene.id
                 status.active_encoder = encoder_session.candidates_for_clip()[0]
                 status.updated_at = _utcnow()
@@ -322,11 +335,13 @@ class ExportManager:
                     http_client=self._http_client,
                     cancel_event=cancel_event,
                     register_process=_register_proc,
+                    coverr_api_key=coverr_api_key,
                 )
                 clip_elapsed = max(0.01, time.perf_counter() - t0)
                 clip_elapsed_samples.append(clip_elapsed)
 
-                clip_filenames.append(clip_name)
+                clip_filenames.append(clip_rel_path)
+                used_clips_by_scene_id[scene.id] = outcome.used_clip
                 if outcome.real_clip_rendered:
                     rendered_real_clips += 1
                 if outcome.used_black_filler:
@@ -364,24 +379,25 @@ class ExportManager:
                 )
                 return
 
-            # Copy original narration audio into export folder.
+            # Copy original narration audio into audio/ subfolder.
             source_audio_path = (
                 self._project_store.project_dir(timeline.project.id)
                 / timeline.project.audio.path
             )
-            audio_export_name = Path(timeline.project.audio.filename).name or timeline.project.audio.path
+            audio_export_name = Path(timeline.project.audio.filename).name or Path(timeline.project.audio.path).name
+            audio_rel_path = f"audio/{audio_export_name}"
             if source_audio_path.exists():
                 await asyncio.to_thread(
                     shutil.copyfile,
                     source_audio_path,
-                    output_dir / audio_export_name,
+                    audio_dir / audio_export_name,
                 )
             else:
                 warnings.append(
                     f"Original narration audio missing at {source_audio_path}; omitted from export folder."
                 )
 
-            # Generate captions.srt, timeline.fcpxml, and CREDITS.txt.
+            # Generate captions.srt, timeline.fcpxml, and CREDITS.txt at export root.
             width, height = target_dimensions(
                 timeline.settings.format,
                 status.resolution_preset,
@@ -391,7 +407,7 @@ class ExportManager:
                 write_timeline_fcpxml,
                 timeline,
                 clip_filenames,
-                audio_export_name,
+                audio_rel_path,
                 output_dir / "timeline.fcpxml",
                 width=width,
                 height=height,
@@ -403,10 +419,13 @@ class ExportManager:
                 clip_filenames,
                 filler_scene_ids,
                 output_dir / "CREDITS.txt",
+                used_clips_by_scene_id=used_clips_by_scene_id,
             )
 
             artifacts = sorted(
-                path.name for path in output_dir.iterdir() if path.is_file()
+                path.relative_to(output_dir).as_posix()
+                for path in output_dir.rglob("*")
+                if path.is_file()
             )
             now = _utcnow()
             status.status = "completed"

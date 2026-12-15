@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://foxet.local/schemas/timeline/1.1.0/timeline.schema.json",
+  "$id": "https://foxet.local/schemas/timeline/1.2.0/timeline.schema.json",
   "title": "FoxetTimeline",
   "$defs": {
     "AudioSource": {
@@ -91,12 +91,15 @@
         },
         "provider": {
           "enum": [
-            "pexels",
+            "coverr",
             "pixabay",
             "openverse",
             "wikimedia",
             "wikipedia",
-            "nasa"
+            "nasa",
+            "smithsonian",
+            "europeana",
+            "pexels"
           ],
           "title": "Provider",
           "type": "string"
@@ -371,6 +374,18 @@
           "default": null,
           "title": "Entity Focus"
         },
+        "fallback_query": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Fallback Query"
+        },
         "selected_clip": {
           "anyOf": [
             {
@@ -418,6 +433,18 @@
           "default": false,
           "title": "Needs Review",
           "type": "boolean"
+        },
+        "review_reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Review Reason"
         }
       },
       "required": [
@@ -439,12 +466,15 @@
       "properties": {
         "provider": {
           "enum": [
-            "pexels",
+            "coverr",
             "pixabay",
             "openverse",
             "wikimedia",
             "wikipedia",
-            "nasa"
+            "nasa",
+            "smithsonian",
+            "europeana",
+            "pexels"
           ],
           "title": "Provider",
           "type": "string"
@@ -562,9 +592,22 @@
           "default": null,
           "title": "Gemini Model"
         },
+        "story_theme": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Story Theme"
+        },
         "visual_scoring_mode": {
           "default": "lite",
           "enum": [
+            "gemini_vision",
             "full",
             "lite"
           ],
@@ -574,12 +617,15 @@
         "providers_queried": {
           "items": {
             "enum": [
-              "pexels",
+              "coverr",
               "pixabay",
               "openverse",
               "wikimedia",
               "wikipedia",
-              "nasa"
+              "nasa",
+              "smithsonian",
+              "europeana",
+              "pexels"
             ],
             "type": "string"
           },
@@ -607,8 +653,8 @@
   "description": "Versioned root contract persisted to timeline.json.",
   "properties": {
     "schema_version": {
-      "const": "1.1.0",
-      "default": "1.1.0",
+      "const": "1.2.0",
+      "default": "1.2.0",
       "title": "Schema Version",
       "type": "string"
     },

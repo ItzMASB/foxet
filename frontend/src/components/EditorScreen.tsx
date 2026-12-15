@@ -110,6 +110,7 @@ export function EditorScreen({
           match_score: chosenAlt.match_score,
           source_attribution: chosenAlt.attribution,
           needs_review: false,
+          review_reason: null,
         };
       }),
     }));
@@ -141,7 +142,9 @@ export function EditorScreen({
     setDraft((prev) => ({
       ...prev,
       scenes: prev.scenes.map((scene) =>
-        scene.id === sceneId ? { ...scene, needs_review: false } : scene
+        scene.id === sceneId
+          ? { ...scene, needs_review: false, review_reason: null }
+          : scene
       ),
     }));
     setHasUnsavedChanges(true);

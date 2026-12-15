@@ -28,6 +28,7 @@ from app.config import (
     AppConfig,
 )
 from app.services.export_engine import ExportManager
+from app.services.llm_router import LLMRouter
 from app.services.media_search import MediaSearchService
 from app.services.pipeline import JobManager
 from app.services.story import StoryService
@@ -61,6 +62,7 @@ def create_app(
     story_service: Optional[StoryService] = None,
     media_search_service: Optional[MediaSearchService] = None,
     export_manager: Optional[ExportManager] = None,
+    llm_router: Optional[LLMRouter] = None,
     frontend_dist_dir: Optional[Path] = None,
 ) -> FastAPI:
     """Create the Foxet FastAPI app bound to local-only host rules."""
@@ -72,16 +74,20 @@ def create_app(
 
     settings_store = SettingsStore(resolved_config)
     project_store = ProjectStore(resolved_config)
+    resolved_router = llm_router or LLMRouter(resolved_config)
 
     resolved_transcriber = transcriber or FasterWhisperTranscriber(resolved_config)
-    resolved_story = story_service or StoryService(resolved_config)
+    resolved_story = story_service or StoryService(resolved_config, llm_router=resolved_router)
     resolved_media = media_search_service or MediaSearchService(
         default_visual_scoring_mode=resolved_config.visual_scoring_mode,  # type: ignore[arg-type]
     )
     resolved_export_manager = export_manager or ExportManager(
         config=resolved_config,
         project_store=project_store,
+        settings_store=settings_store,
     )
+
+    job_router = getattr(resolved_story, "_llm_router", None) or resolved_router
 
     job_manager = JobManager(
         config=resolved_config,
@@ -90,6 +96,7 @@ def create_app(
         transcriber=resolved_transcriber,
         story_service=resolved_story,
         media_search_service=resolved_media,
+        llm_router=job_router,
     )
 
     @asynccontextmanager
@@ -122,6 +129,7 @@ def create_app(
     app.state.config = resolved_config
     app.state.settings_store = settings_store
     app.state.project_store = project_store
+    app.state.llm_router = getattr(resolved_story, "_llm_router", resolved_router)
     app.state.job_manager = job_manager
     app.state.export_manager = resolved_export_manager
 

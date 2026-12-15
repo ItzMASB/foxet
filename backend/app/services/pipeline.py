@@ -23,6 +23,7 @@ from app.models.timeline import (
     Timeline,
     TimelineMetadata,
 )
+from app.services.llm_router import LLMRouter
 from app.services.media_search import MediaSearchService
 from app.services.pacing import pace_words_into_scenes
 from app.services.story import StoryService
@@ -34,7 +35,7 @@ STEP_LABELS: dict[PipelineStepName, str] = {
     "transcribing": "Transcribe Voiceover (Word-Level)",
     "pacing": "Group Words into Contiguous Scenes",
     "understanding": "Generate Visual Search Queries",
-    "searching": "Search Pexels & Pixabay Stock Clips",
+    "searching": "Search Stock & Real-Photo Archives",
     "assembling": "Assemble & Validate timeline.json",
 }
 
@@ -70,6 +71,7 @@ class JobManager:
         transcriber: FasterWhisperTranscriber,
         story_service: StoryService,
         media_search_service: MediaSearchService,
+        llm_router: Optional[LLMRouter] = None,
     ) -> None:
         self._config = config
         self._settings_store = settings_store
@@ -77,6 +79,7 @@ class JobManager:
         self._transcriber = transcriber
         self._story_service = story_service
         self._media_search_service = media_search_service
+        self._llm_router = llm_router or getattr(story_service, "_llm_router", None) or LLMRouter(config)
         self._tasks: dict[str, asyncio.Task[None]] = {}
 
     def submit_job(
@@ -185,6 +188,7 @@ class JobManager:
         warnings: list[str] = []
         try:
             stored_settings = self._settings_store.load()
+            router_session = self._llm_router.new_session(stored_settings)
 
             # 1. Transcription
             self._start_step(
@@ -213,6 +217,7 @@ class JobManager:
                 transcript.words,
                 transcript.duration_sec,
                 job.settings,
+                pacing_sections=stored_settings.pacing_sections,
             )
             self._complete_step(
                 job,
@@ -231,6 +236,7 @@ class JobManager:
                 paced_scenes,
                 job.settings,
                 stored_settings,
+                router_session=router_session,
             )
             warnings.extend(story_result.warnings)
             job.warnings = list(dict.fromkeys(warnings))
@@ -244,13 +250,15 @@ class JobManager:
             self._start_step(
                 job,
                 "searching",
-                "Searching Pexels and Pixabay in parallel...",
+                "Searching Coverr, Pixabay, and real-photo archives...",
             )
             media_result = await self._media_search_service.search_scenes(
                 paced_scenes,
                 story_result.plans_by_scene_id,
                 job.settings,
                 stored_settings,
+                story_theme=story_result.story_theme,
+                router_session=router_session,
             )
             warnings.extend(media_result.warnings)
             job.warnings = list(dict.fromkeys(warnings))
@@ -282,6 +290,7 @@ class JobManager:
                         spoken_line=paced.spoken_line,
                         words=paced.words,
                         visual_query=plan.visual_query,
+                        fallback_query=plan.fallback_query or None,
                         visual_query_source=plan.source,
                         visual_keywords=plan.visual_keywords,
                         prefers_real_photo=plan.prefers_real_photo,
@@ -291,6 +300,7 @@ class JobManager:
                         match_score=selected.match_score if selected else None,
                         source_attribution=selected.attribution if selected else None,
                         needs_review=match.needs_review,
+                        review_reason=match.review_reason,
                     )
                 )
 
@@ -315,6 +325,7 @@ class JobManager:
                 metadata=TimelineMetadata(
                     job_id=job.job_id,
                     whisper_model=transcript.whisper_model,
+                    story_theme=story_result.story_theme,
                     story_engine=story_result.story_engine,
                     gemini_model=story_result.gemini_model,
                     visual_scoring_mode=media_result.visual_scoring_mode,

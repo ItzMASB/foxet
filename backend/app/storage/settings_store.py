@@ -1,4 +1,4 @@
-"""Local config.json persistence with atomic writes, POSIX 0600 permissions, and strict masking."""
+"""Local config.json persistence with atomic writes, legacy migration, and strict masking."""
 
 from __future__ import annotations
 
@@ -7,15 +7,23 @@ import os
 import tempfile
 import threading
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
-from app.config import AVAILABLE_GEMINI_MODELS, AppConfig
+from app.config import (
+    AVAILABLE_GEMINI_MODELS,
+    DEFAULT_OLLAMA_BASE_URL,
+    AppConfig,
+)
 from app.models.settings import (
     ApiKeyStatus,
+    PublicAIProviderSlot,
     SettingsKeysStatus,
     SettingsResponse,
     SettingsUpdateRequest,
+    StoredAIProviderSlot,
     StoredSettings,
+    default_ai_provider_slots,
+    default_model_for_provider,
     mask_api_key,
 )
 
@@ -36,8 +44,27 @@ def _normalize_optional_value(value: Optional[str]) -> Optional[str]:
     return stripped if stripped else None
 
 
+def _ensure_all_default_slots(raw_slots: list[StoredAIProviderSlot]) -> list[StoredAIProviderSlot]:
+    by_id: dict[str, StoredAIProviderSlot] = {}
+    for slot in raw_slots:
+        by_id[slot.id] = slot
+
+    merged: list[StoredAIProviderSlot] = []
+    for default_slot in default_ai_provider_slots():
+        existing = by_id.pop(default_slot.id, None)
+        if existing is not None:
+            merged.append(existing)
+        else:
+            merged.append(default_slot)
+
+    # Preserve any additional custom slots if present.
+    merged.extend(by_id.values())
+    merged.sort(key=lambda s: s.priority)
+    return merged
+
+
 class SettingsStore:
-    """Thread-safe local storage for API keys and model preferences."""
+    """Thread-safe local storage for prioritized AI slots, media keys, and preferences."""
 
     def __init__(self, config: AppConfig) -> None:
         self._config = config
@@ -48,15 +75,38 @@ class SettingsStore:
         return self._config.config_file
 
     def load(self) -> StoredSettings:
-        """Load raw stored settings from config.json (for internal backend service use)."""
+        """Load raw stored settings from config.json (migrating legacy keys if present)."""
         with self._lock:
             return self._load_unlocked()
 
     def _load_unlocked(self) -> StoredSettings:
         if not self.config_file.exists():
             return StoredSettings()
-        raw = json.loads(self.config_file.read_text(encoding="utf-8"))
-        return StoredSettings.model_validate(raw)
+
+        raw: dict[str, Any] = json.loads(self.config_file.read_text(encoding="utf-8"))
+        # Strip removed Pexels key from loaded raw dict while migrating legacy Gemini key/model.
+        legacy_gemini_key = _normalize_optional_value(raw.pop("gemini_api_key", None))
+        legacy_gemini_model = _normalize_optional_value(raw.pop("gemini_model", None))
+        raw.pop("pexels_api_key", None)
+
+        settings = StoredSettings.model_validate(raw)
+        slots = _ensure_all_default_slots(settings.ai_providers)
+
+        if legacy_gemini_key or legacy_gemini_model:
+            for idx, slot in enumerate(slots):
+                if slot.id == "gemini_1":
+                    updated_key = slot.api_key or legacy_gemini_key
+                    updated_model = slot.model or legacy_gemini_model
+                    slots[idx] = slot.model_copy(
+                        update={
+                            "api_key": updated_key,
+                            "model": updated_model,
+                            "enabled": True if updated_key else slot.enabled,
+                        }
+                    )
+                    break
+
+        return settings.model_copy(update={"ai_providers": slots})
 
     def save(self, settings: StoredSettings) -> StoredSettings:
         """Persist settings atomically with owner-only POSIX file permissions."""
@@ -65,7 +115,10 @@ class SettingsStore:
 
     def _save_unlocked(self, settings: StoredSettings) -> StoredSettings:
         self._config.data_dir.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(settings.model_dump(mode="json"), indent=2) + "\n"
+        normalized = settings.model_copy(
+            update={"ai_providers": _ensure_all_default_slots(settings.ai_providers)}
+        )
+        payload = json.dumps(normalized.model_dump(mode="json"), indent=2) + "\n"
         fd, tmp_name = tempfile.mkstemp(
             prefix="config.",
             suffix=".tmp",
@@ -83,7 +136,7 @@ class SettingsStore:
         finally:
             if tmp_path.exists():
                 tmp_path.unlink(missing_ok=True)
-        return settings
+        return normalized
 
     def update(self, patch: SettingsUpdateRequest) -> SettingsResponse:
         """Apply partial updates from PUT /api/settings and return masked response."""
@@ -92,16 +145,70 @@ class SettingsStore:
             updated_data = current.model_dump()
 
             for field_name in (
-                "pexels_api_key",
+                "coverr_api_key",
                 "pixabay_api_key",
-                "gemini_api_key",
-                "gemini_model",
+                "smithsonian_api_key",
+                "europeana_api_key",
                 "visual_scoring_mode",
             ):
                 if field_name in patch.model_fields_set:
                     updated_data[field_name] = _normalize_optional_value(
                         getattr(patch, field_name)
                     )
+
+            for bool_field in ("enable_real_photos", "ai_clip_verification"):
+                if bool_field in patch.model_fields_set:
+                    val = getattr(patch, bool_field)
+                    if val is not None:
+                        updated_data[bool_field] = bool(val)
+
+            if "pacing_sections" in patch.model_fields_set and patch.pacing_sections is not None:
+                updated_data["pacing_sections"] = patch.pacing_sections.model_dump()
+
+            slots_by_id = {
+                slot.id: slot.model_copy() for slot in _ensure_all_default_slots(current.ai_providers)
+            }
+
+            if "ai_providers" in patch.model_fields_set and patch.ai_providers is not None:
+                for slot_patch in patch.ai_providers:
+                    existing = slots_by_id.get(slot_patch.id)
+                    if existing is None:
+                        continue
+                    slot_updates: dict[str, Any] = {}
+                    if "name" in slot_patch.model_fields_set:
+                        clean_name = _normalize_optional_value(slot_patch.name)
+                        if clean_name:
+                            slot_updates["name"] = clean_name
+                    if "enabled" in slot_patch.model_fields_set and slot_patch.enabled is not None:
+                        slot_updates["enabled"] = bool(slot_patch.enabled)
+                    if "priority" in slot_patch.model_fields_set and slot_patch.priority is not None:
+                        slot_updates["priority"] = int(slot_patch.priority)
+                    if "api_key" in slot_patch.model_fields_set:
+                        slot_updates["api_key"] = _normalize_optional_value(slot_patch.api_key)
+                    if "model" in slot_patch.model_fields_set:
+                        slot_updates["model"] = _normalize_optional_value(slot_patch.model)
+                    if "base_url" in slot_patch.model_fields_set:
+                        clean_url = _normalize_optional_value(slot_patch.base_url)
+                        if existing.provider == "ollama" and clean_url is None:
+                            clean_url = DEFAULT_OLLAMA_BASE_URL
+                        slot_updates["base_url"] = clean_url
+                    slots_by_id[slot_patch.id] = existing.model_copy(update=slot_updates)
+
+            # Map legacy top-level gemini_api_key / gemini_model onto gemini_1.
+            g1 = slots_by_id.get("gemini_1")
+            if g1 is not None:
+                g1_updates: dict[str, Any] = {}
+                if "gemini_api_key" in patch.model_fields_set:
+                    g1_updates["api_key"] = _normalize_optional_value(patch.gemini_api_key)
+                if "gemini_model" in patch.model_fields_set:
+                    g1_updates["model"] = _normalize_optional_value(patch.gemini_model)
+                if g1_updates:
+                    slots_by_id["gemini_1"] = g1.model_copy(update=g1_updates)
+
+            updated_data["ai_providers"] = [
+                s.model_dump()
+                for s in sorted(slots_by_id.values(), key=lambda item: item.priority)
+            ]
 
             saved = self._save_unlocked(StoredSettings.model_validate(updated_data))
             return self.to_public_response(saved)
@@ -112,11 +219,56 @@ class SettingsStore:
 
     def to_public_response(self, stored: StoredSettings) -> SettingsResponse:
         """Convert stored settings into a strictly masked public response."""
-        pexels_masked = mask_api_key(stored.pexels_api_key)
+        coverr_masked = mask_api_key(stored.coverr_api_key)
         pixabay_masked = mask_api_key(stored.pixabay_api_key)
-        gemini_masked = mask_api_key(stored.gemini_api_key)
+        smithsonian_masked = mask_api_key(stored.smithsonian_api_key)
+        europeana_masked = mask_api_key(stored.europeana_api_key)
 
-        effective_gemini_model = stored.gemini_model or self._config.gemini_model
+        sorted_slots = sorted(
+            _ensure_all_default_slots(stored.ai_providers),
+            key=lambda s: s.priority,
+        )
+        public_slots: list[PublicAIProviderSlot] = []
+        for slot in sorted_slots:
+            masked_slot_key = mask_api_key(slot.api_key)
+            if slot.provider == "ollama":
+                configured = bool((slot.base_url or DEFAULT_OLLAMA_BASE_URL).strip())
+            else:
+                configured = masked_slot_key is not None
+            resolved_model = (
+                slot.model
+                if slot.model and slot.model.strip()
+                else default_model_for_provider(
+                    slot.provider,
+                    gemini_default=self._config.gemini_model,
+                )
+            )
+            public_slots.append(
+                PublicAIProviderSlot(
+                    id=slot.id,
+                    name=slot.name,
+                    provider=slot.provider,
+                    enabled=slot.enabled,
+                    priority=slot.priority,
+                    configured=configured,
+                    masked_key=masked_slot_key,
+                    model=slot.model,
+                    resolved_model=resolved_model,
+                    base_url=slot.base_url,
+                )
+            )
+
+        primary_gemini = stored.primary_gemini_slot()
+        gemini_key_to_mask = primary_gemini.api_key if primary_gemini else None
+        if not gemini_key_to_mask:
+            for slot in sorted_slots:
+                if slot.provider == "gemini" and slot.api_key:
+                    gemini_key_to_mask = slot.api_key
+                    break
+        gemini_masked = mask_api_key(gemini_key_to_mask)
+
+        gemini_override = primary_gemini.model if primary_gemini else None
+        effective_gemini_model = gemini_override or self._config.gemini_model
         available_models = list(AVAILABLE_GEMINI_MODELS)
         if effective_gemini_model not in available_models:
             available_models.append(effective_gemini_model)
@@ -126,12 +278,24 @@ class SettingsStore:
 
         return SettingsResponse(
             keys=SettingsKeysStatus(
-                pexels=ApiKeyStatus(configured=pexels_masked is not None, masked=pexels_masked),
+                coverr=ApiKeyStatus(configured=coverr_masked is not None, masked=coverr_masked),
                 pixabay=ApiKeyStatus(configured=pixabay_masked is not None, masked=pixabay_masked),
+                smithsonian=ApiKeyStatus(
+                    configured=smithsonian_masked is not None,
+                    masked=smithsonian_masked,
+                ),
+                europeana=ApiKeyStatus(
+                    configured=europeana_masked is not None,
+                    masked=europeana_masked,
+                ),
                 gemini=ApiKeyStatus(configured=gemini_masked is not None, masked=gemini_masked),
             ),
+            ai_providers=public_slots,
+            enable_real_photos=stored.enable_real_photos,
+            ai_clip_verification=stored.ai_clip_verification,
+            pacing_sections=stored.pacing_sections,
             gemini_model=effective_gemini_model,
-            gemini_model_override=stored.gemini_model,
+            gemini_model_override=gemini_override,
             default_gemini_model=self._config.gemini_model,
             available_gemini_models=available_models,
             visual_scoring_mode=effective_visual_mode,  # type: ignore[arg-type]

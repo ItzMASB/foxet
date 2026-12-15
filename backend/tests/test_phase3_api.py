@@ -231,14 +231,14 @@ def test_diagnostics_never_leaks_saved_api_keys(
     api_client: TestClient,
     isolated_config: AppConfig,
 ) -> None:
-    raw_pexels = "PX_SUPER_SECRET_KEY_991122"
+    raw_coverr = "CV_SUPER_SECRET_KEY_991122"
     raw_pixabay = "PB_SUPER_SECRET_KEY_334455"
     raw_gemini = "AIzaSy_SUPER_SECRET_GEMINI_778899"
 
     put_res = api_client.put(
         "/api/settings",
         json={
-            "pexels_api_key": raw_pexels,
+            "coverr_api_key": raw_coverr,
             "pixabay_api_key": raw_pixabay,
             "gemini_api_key": raw_gemini,
         },
@@ -269,7 +269,7 @@ def test_diagnostics_never_leaks_saved_api_keys(
             updated_at=now,
             error=f"Authorization: {raw_gemini}",
             warnings=[
-                f"GET https://pixabay.com/api/videos/?key={raw_pixabay}&q=city failed; pexels={raw_pexels}"
+                f"GET https://pixabay.com/api/videos/?key={raw_pixabay}&q=city failed; coverr={raw_coverr}"
             ],
         )
     )
@@ -278,10 +278,10 @@ def test_diagnostics_never_leaks_saved_api_keys(
     assert json_resp.status_code == 200
     json_body = json_resp.text
     parsed = json_resp.json()
-    assert parsed["settings_summary"]["pexels_configured"] is True
+    assert parsed["settings_summary"]["coverr_configured"] is True
     assert parsed["settings_summary"]["pixabay_configured"] is True
     assert parsed["settings_summary"]["gemini_configured"] is True
-    assert raw_pexels not in json_body
+    assert raw_coverr not in json_body
     assert raw_pixabay not in json_body
     assert raw_gemini not in json_body
     # Also ensure masked tails are not present in diagnostics.
@@ -292,7 +292,7 @@ def test_diagnostics_never_leaks_saved_api_keys(
     text_resp = api_client.get("/api/system/diagnostics?format=text")
     assert text_resp.status_code == 200
     assert text_resp.headers["content-type"].startswith("text/plain")
-    assert raw_pexels not in text_resp.text
+    assert raw_coverr not in text_resp.text
     assert raw_pixabay not in text_resp.text
     assert raw_gemini not in text_resp.text
     assert "[REDACTED]" in text_resp.text

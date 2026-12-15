@@ -17,21 +17,27 @@ interface SceneCardProps {
 }
 
 const PROVIDER_COLORS: Record<MediaProvider, string> = {
+  coverr: "bg-teal-500",
   pexels: "bg-emerald-500",
   pixabay: "bg-lime-500",
   openverse: "bg-violet-500",
   wikimedia: "bg-sky-500",
   wikipedia: "bg-indigo-500",
   nasa: "bg-amber-500",
+  smithsonian: "bg-cyan-500",
+  europeana: "bg-purple-500",
 };
 
 const PROVIDER_LABELS: Record<MediaProvider, string> = {
+  coverr: "Coverr",
   pexels: "Pexels",
   pixabay: "Pixabay",
   openverse: "Openverse",
   wikimedia: "Wikimedia Commons",
   wikipedia: "Wikipedia",
   nasa: "NASA Image Library",
+  smithsonian: "Smithsonian Open Access",
+  europeana: "Europeana",
 };
 
 export function SceneCard({
@@ -72,7 +78,7 @@ export function SceneCard({
             <button
               type="button"
               onClick={() => onClearNeedsReview(scene.id)}
-              title="Click to mark reviewed"
+              title={scene.review_reason || "Click to mark reviewed"}
               className="inline-flex items-center gap-1 rounded-lg bg-rose-500/15 px-2 py-0.5 text-[11px] font-semibold text-rose-700 transition hover:bg-rose-500/25 dark:text-rose-200"
             >
               <AlertTriangle className="h-3 w-3" />
@@ -182,9 +188,11 @@ export function SceneCard({
             <p className="text-xs font-medium text-slate-600 dark:text-slate-300">
               No matching clip selected for this scene
             </p>
-            <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-              {scene.alternates.length > 0
-                ? "Pick an alternate above, or export will insert a clean black frame."
+            <p className="mt-0.5 max-w-md text-[11px] text-slate-500 dark:text-slate-400">
+              {scene.review_reason
+                ? scene.review_reason
+                : scene.alternates.length > 0
+                ? "Pick an alternate above, or export will use a verified alternate / black filler."
                 : "Export will render a black filler clip matching scene duration."}
             </p>
           </div>

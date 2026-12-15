@@ -22,22 +22,25 @@ def test_settings_persistence_masking_and_partial_updates(
     initial = api_client.get("/api/settings")
     assert initial.status_code == 200
     body = initial.json()
-    assert body["keys"]["pexels"] == {"configured": False, "masked": None}
+    assert body["keys"]["coverr"] == {"configured": False, "masked": None}
     assert body["keys"]["pixabay"] == {"configured": False, "masked": None}
+    assert body["keys"]["smithsonian"] == {"configured": False, "masked": None}
+    assert body["keys"]["europeana"] == {"configured": False, "masked": None}
     assert body["keys"]["gemini"] == {"configured": False, "masked": None}
+    assert len(body["ai_providers"]) == 7
     assert body["gemini_model"] == DEFAULT_GEMINI_MODEL
     assert body["default_gemini_model"] == "gemini-3.5-flash-lite"
     assert "gemini-4-hydrogen" in body["available_gemini_models"]
 
     # PUT saves keys to isolated tmp_path config.json and strictly masks them in response.
-    raw_pexels = "px_secret_key_1234567890"
+    raw_coverr = "cv_secret_key_1234567890"
     raw_pixabay = "pb_secret_key_abcdefghij"
     raw_gemini = "AIzaSySecretGeminiKey9999"
 
     put_resp = api_client.put(
         "/api/settings",
         json={
-            "pexels_api_key": raw_pexels,
+            "coverr_api_key": raw_coverr,
             "pixabay_api_key": raw_pixabay,
             "gemini_api_key": raw_gemini,
             "gemini_model": "gemini-4-hydrogen",
@@ -45,12 +48,12 @@ def test_settings_persistence_masking_and_partial_updates(
     )
     assert put_resp.status_code == 200
     put_text = put_resp.text
-    assert raw_pexels not in put_text
+    assert raw_coverr not in put_text
     assert raw_pixabay not in put_text
     assert raw_gemini not in put_text
 
     put_json = put_resp.json()
-    assert put_json["keys"]["pexels"] == {"configured": True, "masked": "••••••••7890"}
+    assert put_json["keys"]["coverr"] == {"configured": True, "masked": "••••••••7890"}
     assert put_json["keys"]["pixabay"] == {"configured": True, "masked": "••••••••ghij"}
     assert put_json["keys"]["gemini"] == {"configured": True, "masked": "••••••••9999"}
     assert put_json["gemini_model"] == "gemini-4-hydrogen"
@@ -59,7 +62,7 @@ def test_settings_persistence_masking_and_partial_updates(
     # GET never leaks raw keys either.
     get_resp = api_client.get("/api/settings")
     assert get_resp.status_code == 200
-    assert raw_pexels not in get_resp.text
+    assert raw_coverr not in get_resp.text
     assert raw_pixabay not in get_resp.text
     assert raw_gemini not in get_resp.text
     assert get_resp.json()["keys"]["gemini"]["masked"] == "••••••••9999"
@@ -67,8 +70,10 @@ def test_settings_persistence_masking_and_partial_updates(
     # Config file exists on disk inside tmp_path with raw keys stored locally.
     assert isolated_config.config_file.exists()
     disk_payload = json.loads(isolated_config.config_file.read_text(encoding="utf-8"))
-    assert disk_payload["pexels_api_key"] == raw_pexels
-    assert disk_payload["gemini_model"] == "gemini-4-hydrogen"
+    assert disk_payload["coverr_api_key"] == raw_coverr
+    g1_slot = next(s for s in disk_payload["ai_providers"] if s["id"] == "gemini_1")
+    assert g1_slot["api_key"] == raw_gemini
+    assert g1_slot["model"] == "gemini-4-hydrogen"
     if os.name != "nt":
         assert (isolated_config.config_file.stat().st_mode & 0o777) == 0o600
 
@@ -79,7 +84,7 @@ def test_settings_persistence_masking_and_partial_updates(
     )
     assert clear_resp.status_code == 200
     clear_json = clear_resp.json()
-    assert clear_json["keys"]["pexels"] == {"configured": True, "masked": "••••••••7890"}
+    assert clear_json["keys"]["coverr"] == {"configured": True, "masked": "••••••••7890"}
     assert clear_json["keys"]["pixabay"] == {"configured": False, "masked": None}
     assert clear_json["keys"]["gemini"] == {"configured": True, "masked": "••••••••9999"}
     assert clear_json["gemini_model"] == "gemini-3.5-flash-lite"

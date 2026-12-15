@@ -2,18 +2,22 @@ export type VideoFormat = "16:9" | "9:16" | "1:1";
 export type PaceMode = "relaxed" | "balanced" | "dynamic";
 export type HookMode = "punchy_30s" | "normal";
 export type MediaProvider =
-  | "pexels"
+  | "coverr"
   | "pixabay"
   | "openverse"
   | "wikimedia"
   | "wikipedia"
-  | "nasa";
+  | "nasa"
+  | "smithsonian"
+  | "europeana"
+  | "pexels";
 export type MediaType = "video" | "image";
 export type VisualQuerySource = "gemini" | "fallback";
 export type StoryEngine = "gemini" | "local_fallback";
-export type VisualScoringMode = "full" | "lite";
+export type VisualScoringMode = "gemini_vision" | "full" | "lite";
 export type ResolutionPreset = "1080p" | "720p" | "360p";
 export type ExportState = "queued" | "running" | "completed" | "failed" | "cancelled";
+export type AIProviderType = "gemini" | "openrouter" | "groq" | "ollama";
 
 export type PipelineStepName =
   | "transcribing"
@@ -76,6 +80,7 @@ export interface Scene {
   spoken_line: string;
   words: TimedWord[];
   visual_query: string;
+  fallback_query?: string | null;
   visual_query_source: VisualQuerySource;
   visual_keywords: string[];
   prefers_real_photo: boolean;
@@ -85,6 +90,7 @@ export interface Scene {
   match_score: number | null;
   source_attribution: SourceAttribution | null;
   needs_review: boolean;
+  review_reason?: string | null;
 }
 
 export interface AudioSource {
@@ -106,6 +112,7 @@ export interface ProjectInfo {
 export interface TimelineMetadata {
   job_id: string;
   whisper_model: string;
+  story_theme?: string | null;
   story_engine: StoryEngine;
   gemini_model: string | null;
   visual_scoring_mode: VisualScoringMode;
@@ -114,7 +121,7 @@ export interface TimelineMetadata {
 }
 
 export interface Timeline {
-  schema_version: "1.1.0";
+  schema_version: "1.2.0";
   project: ProjectInfo;
   settings: GenerationSettings;
   scenes: Scene[];
@@ -144,12 +151,37 @@ export interface ApiKeyStatus {
   masked: string | null;
 }
 
+export interface PublicAIProviderSlot {
+  id: string;
+  name: string;
+  provider: AIProviderType;
+  enabled: boolean;
+  priority: number;
+  configured: boolean;
+  masked_key: string | null;
+  model: string | null;
+  resolved_model: string;
+  base_url: string | null;
+}
+
+export interface PacingSections {
+  best_until_min: number;
+  better_until_min: number;
+  good_until_min: number;
+}
+
 export interface SettingsResponse {
   keys: {
-    pexels: ApiKeyStatus;
+    coverr: ApiKeyStatus;
     pixabay: ApiKeyStatus;
+    smithsonian: ApiKeyStatus;
+    europeana: ApiKeyStatus;
     gemini: ApiKeyStatus;
   };
+  ai_providers?: PublicAIProviderSlot[];
+  enable_real_photos?: boolean;
+  ai_clip_verification?: boolean;
+  pacing_sections?: PacingSections;
   gemini_model: string;
   gemini_model_override: string | null;
   default_gemini_model: string;
@@ -160,11 +192,16 @@ export interface SettingsResponse {
 }
 
 export interface SettingsUpdateRequest {
-  pexels_api_key?: string | null;
+  coverr_api_key?: string | null;
   pixabay_api_key?: string | null;
+  smithsonian_api_key?: string | null;
+  europeana_api_key?: string | null;
   gemini_api_key?: string | null;
   gemini_model?: string | null;
   visual_scoring_mode?: VisualScoringMode | null;
+  enable_real_photos?: boolean;
+  ai_clip_verification?: boolean;
+  pacing_sections?: PacingSections;
 }
 
 export interface JobStepProgress {
