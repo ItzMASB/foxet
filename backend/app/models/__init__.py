@@ -17,7 +17,9 @@ from app.models.projects import (
     DiagnosticsJobEntry,
     DiagnosticsResponse,
     DiagnosticsSettingsSummary,
+    ProjectDeleteResponse,
     ProjectListResponse,
+    ProjectRenameRequest,
     ProjectSummary,
 )
 from app.models.settings import (
@@ -86,8 +88,10 @@ __all__ = [
     "PaceMode",
     "PacingSections",
     "PipelineStepName",
+    "ProjectDeleteResponse",
     "ProjectInfo",
     "ProjectListResponse",
+    "ProjectRenameRequest",
     "ProjectSummary",
     "PublicAIProviderSlot",
     "ResolutionPreset",

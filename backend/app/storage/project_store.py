@@ -1,19 +1,177 @@
-"""Atomic local persistence for job status, audio uploads, transcripts, and timeline.json."""
+"""Atomic local persistence for job status, audio uploads, transcripts, timelines, disk size, and safe deletion."""
 
 from __future__ import annotations
 
 import json
 import os
+import re
+import shutil
+import stat
 import tempfile
 import threading
+import time
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from app.config import AppConfig
 from app.models.exports import ExportState, ExportStatus
 from app.models.jobs import JobStatus
 from app.models.projects import ProjectSummary
 from app.models.timeline import Timeline
+
+_VALID_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def validate_project_id(project_id: str) -> str:
+    """Validate project_id strictly to prevent path traversal or invalid filenames."""
+    raw = (project_id or "").strip()
+    if (
+        not raw
+        or raw in {".", ".."}
+        or "/" in raw
+        or "\\" in raw
+        or "\x00" in raw
+        or ".." in raw
+        or not _VALID_PROJECT_ID_RE.fullmatch(raw)
+    ):
+        raise ValueError(f"Invalid project_id '{project_id}'.")
+    return raw
+
+
+def ensure_within_data_dir(
+    target: Path,
+    data_dir: Path,
+    *,
+    forbidden_roots: tuple[Path, ...] = (),
+) -> Path:
+    """Verify target stays strictly inside Foxet's configured data_dir and never deletes a root container."""
+    root = Path(data_dir).expanduser().resolve()
+    resolved = Path(target).expanduser().resolve()
+
+    if not resolved.is_relative_to(root) or resolved == root:
+        raise ValueError(
+            f"Refusing path operation outside configured data_dir ({root}): {resolved}"
+        )
+
+    for forbidden in forbidden_roots:
+        if resolved == Path(forbidden).expanduser().resolve():
+            raise ValueError(f"Refusing to delete protected storage root: {resolved}")
+
+    return resolved
+
+
+def _compute_path_bytes(path: Path) -> int:
+    """Calculate total bytes on disk under a file or directory without following symlinks."""
+    try:
+        if path.is_symlink() or not path.exists():
+            return 0
+        if path.is_file():
+            return int(path.stat().st_size)
+    except OSError:
+        return 0
+
+    total = 0
+    for dirpath, _dirnames, filenames in os.walk(path, followlinks=False):
+        for name in filenames:
+            file_path = Path(dirpath) / name
+            try:
+                if not file_path.is_symlink():
+                    total += int(file_path.stat().st_size)
+            except OSError:
+                continue
+    return total
+
+
+def _make_writable(path_str: str) -> None:
+    try:
+        if os.path.isdir(path_str):
+            os.chmod(path_str, stat.S_IRWXU)
+        else:
+            os.chmod(path_str, stat.S_IWRITE | stat.S_IREAD)
+    except OSError:
+        pass
+
+
+def safe_remove_path(
+    target: Path,
+    *,
+    data_dir: Path,
+    forbidden_roots: tuple[Path, ...] = (),
+    max_retries: int = 5,
+    retry_delay_sec: float = 0.08,
+) -> int:
+    """Windows-safe recursive removal clearing read-only bits and retrying transient file locks."""
+    resolved = ensure_within_data_dir(
+        target,
+        data_dir,
+        forbidden_roots=forbidden_roots,
+    )
+    if not target.exists() and not target.is_symlink():
+        return 0
+
+    bytes_before = _compute_path_bytes(resolved)
+
+    if resolved.is_file() or target.is_symlink():
+        last_exc: Optional[OSError] = None
+        for attempt in range(max(1, max_retries)):
+            try:
+                _make_writable(str(resolved))
+                resolved.unlink(missing_ok=True)
+                return bytes_before
+            except PermissionError as exc:
+                last_exc = exc
+            except OSError as exc:
+                last_exc = exc
+            if attempt + 1 < max_retries:
+                time.sleep(retry_delay_sec)
+        if last_exc is not None:
+            raise last_exc
+        return bytes_before
+
+    def _onexc(func: Callable[[str], None], path_str: str, _exc: BaseException) -> None:
+        _make_writable(path_str)
+        func(path_str)
+
+    # Clear read-only attributes upfront across directories and files for Windows reliability.
+    for dirpath, dirnames, filenames in os.walk(resolved, topdown=False, followlinks=False):
+        for filename in filenames:
+            _make_writable(os.path.join(dirpath, filename))
+        for dirname in dirnames:
+            _make_writable(os.path.join(dirpath, dirname))
+    _make_writable(str(resolved))
+
+    last_dir_exc: Optional[OSError] = None
+    for attempt in range(max(1, max_retries)):
+        try:
+            shutil.rmtree(resolved, onexc=_onexc)
+            return bytes_before
+        except OSError as exc:
+            last_dir_exc = exc
+            if attempt + 1 < max_retries:
+                time.sleep(retry_delay_sec)
+    if last_dir_exc is not None:
+        raise last_dir_exc
+    return bytes_before
+
+
+def _dedupe_top_level_paths(paths: list[Path]) -> list[Path]:
+    """Keep only outermost paths so nested files inside already-selected dirs aren't double-counted."""
+    resolved_pairs: list[tuple[Path, Path]] = []
+    seen_resolved: set[Path] = set()
+    for path in paths:
+        res = path.expanduser().resolve()
+        if res not in seen_resolved:
+            seen_resolved.add(res)
+            resolved_pairs.append((path, res))
+
+    resolved_pairs.sort(key=lambda pair: len(pair[1].parts))
+    kept: list[tuple[Path, Path]] = []
+    for orig, res in resolved_pairs:
+        if any(res == existing_res or res.is_relative_to(existing_res) for _, existing_res in kept):
+            continue
+        kept.append((orig, res))
+    return [res for _, res in kept]
 
 
 def _atomic_write_text(target: Path, content: str) -> None:
@@ -42,11 +200,19 @@ class ProjectStore:
         self._config = config
         self._lock = threading.Lock()
 
+    def _protected_roots(self) -> tuple[Path, ...]:
+        return (
+            self._config.projects_dir,
+            self._config.exports_dir,
+            self._config.jobs_dir,
+        )
+
     def job_path(self, job_id: str) -> Path:
         return self._config.jobs_dir / f"{job_id}.json"
 
     def project_dir(self, project_id: str) -> Path:
-        return self._config.projects_dir / project_id
+        safe_id = validate_project_id(project_id)
+        return self._config.projects_dir / safe_id
 
     def timeline_path(self, project_id: str) -> Path:
         return self.project_dir(project_id) / "timeline.json"
@@ -141,32 +307,33 @@ class ProjectStore:
             raw = json.loads(path.read_text(encoding="utf-8"))
             return ExportStatus.model_validate(raw)
 
+    def _list_jobs_unlocked(self) -> list[tuple[Path, JobStatus]]:
+        if not self._config.jobs_dir.exists():
+            return []
+        entries: list[tuple[Path, JobStatus]] = []
+        for path in self._config.jobs_dir.glob("*.json"):
+            if not path.is_file():
+                continue
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                entries.append((path, JobStatus.model_validate(raw)))
+            except Exception:
+                continue
+        entries.sort(key=lambda item: item[1].updated_at, reverse=True)
+        return entries
+
     def list_jobs(self, limit: int = 10) -> list[JobStatus]:
         """List persisted jobs sorted newest updated_at first."""
         with self._lock:
-            if not self._config.jobs_dir.exists():
-                return []
-            jobs: list[JobStatus] = []
-            for path in self._config.jobs_dir.glob("*.json"):
-                if not path.is_file():
-                    continue
-                try:
-                    raw = json.loads(path.read_text(encoding="utf-8"))
-                    jobs.append(JobStatus.model_validate(raw))
-                except Exception:
-                    continue
-            jobs.sort(key=lambda j: j.updated_at, reverse=True)
-            return jobs[: max(0, limit)]
+            return [job for _, job in self._list_jobs_unlocked()][: max(0, limit)]
 
-    def list_exports(self, limit: int = 20) -> list[ExportStatus]:
-        """List persisted exports sorted newest created_at first."""
-        with self._lock:
-            return self._list_exports_unlocked(limit=limit)
-
-    def _list_exports_unlocked(self, limit: Optional[int] = None) -> list[ExportStatus]:
+    def _list_export_entries_unlocked(
+        self,
+        limit: Optional[int] = None,
+    ) -> list[tuple[Path, ExportStatus]]:
         if not self._config.exports_dir.exists():
             return []
-        exports: list[ExportStatus] = []
+        exports: list[tuple[Path, ExportStatus]] = []
         for entry in self._config.exports_dir.iterdir():
             if not entry.is_dir():
                 continue
@@ -175,25 +342,118 @@ class ProjectStore:
                 continue
             try:
                 raw = json.loads(status_path.read_text(encoding="utf-8"))
-                exports.append(ExportStatus.model_validate(raw))
+                exports.append((entry, ExportStatus.model_validate(raw)))
             except Exception:
                 continue
-        exports.sort(key=lambda e: e.created_at, reverse=True)
+        exports.sort(key=lambda item: item[1].created_at, reverse=True)
         return exports if limit is None else exports[: max(0, limit)]
 
+    def _list_exports_unlocked(self, limit: Optional[int] = None) -> list[ExportStatus]:
+        return [exp for _, exp in self._list_export_entries_unlocked(limit=limit)]
+
+    def list_exports(self, limit: int = 20) -> list[ExportStatus]:
+        """List persisted exports sorted newest created_at first."""
+        with self._lock:
+            return self._list_exports_unlocked(limit=limit)
+
+    def _build_project_summary_unlocked(
+        self,
+        *,
+        proj_dir: Path,
+        timeline: Timeline,
+        job_paths_by_project: dict[str, list[Path]],
+        export_entries_by_project: dict[str, list[tuple[Path, ExportStatus]]],
+    ) -> ProjectSummary:
+        pid = timeline.project.id
+        linked_exports = export_entries_by_project.get(pid, [])
+        latest_exp_status: Optional[ExportStatus] = (
+            linked_exports[0][1] if linked_exports else None
+        )
+
+        latest_zip_export_id: Optional[str] = None
+        for _exp_dir, exp in linked_exports:
+            if exp.zip_ready and exp.zip_path:
+                zip_candidate = Path(exp.zip_path)
+                try:
+                    ensure_within_data_dir(
+                        zip_candidate,
+                        self._config.data_dir,
+                        forbidden_roots=self._protected_roots(),
+                    )
+                    if zip_candidate.is_file():
+                        latest_zip_export_id = exp.export_id
+                        break
+                except ValueError:
+                    continue
+
+        candidate_paths: list[Path] = [proj_dir]
+        candidate_paths.extend(job_paths_by_project.get(pid, []))
+        for exp_dir, exp in linked_exports:
+            candidate_paths.append(exp_dir)
+            for extra_raw in (exp.output_dir, exp.zip_path):
+                if extra_raw:
+                    try:
+                        valid_extra = ensure_within_data_dir(
+                            Path(extra_raw),
+                            self._config.data_dir,
+                            forbidden_roots=self._protected_roots(),
+                        )
+                        candidate_paths.append(valid_extra)
+                    except ValueError:
+                        continue
+
+        disk_size_bytes = sum(
+            _compute_path_bytes(path)
+            for path in _dedupe_top_level_paths(candidate_paths)
+        )
+
+        real_photo_count = sum(
+            1
+            for scene in timeline.scenes
+            if scene.selected_clip is not None and scene.selected_clip.media_type == "image"
+        )
+        needs_review_count = sum(1 for scene in timeline.scenes if scene.needs_review)
+
+        return ProjectSummary(
+            id=pid,
+            name=timeline.project.name,
+            created_at=timeline.project.created_at,
+            updated_at=timeline.project.updated_at,
+            duration_sec=timeline.project.audio.duration_sec,
+            scene_count=len(timeline.scenes),
+            real_photo_count=real_photo_count,
+            needs_review_count=needs_review_count,
+            format=timeline.settings.format,
+            latest_export_id=latest_exp_status.export_id if latest_exp_status else None,
+            latest_export_status=latest_exp_status.status if latest_exp_status else None,
+            export_count=len(linked_exports),
+            disk_size_bytes=disk_size_bytes,
+            latest_export_zip_ready=latest_zip_export_id is not None,
+            latest_zip_export_id=latest_zip_export_id,
+        )
+
+    def _collect_project_indexes_unlocked(
+        self,
+    ) -> tuple[dict[str, list[Path]], dict[str, list[tuple[Path, ExportStatus]]]]:
+        job_paths_by_project: dict[str, list[Path]] = {}
+        for job_file, job in self._list_jobs_unlocked():
+            job_paths_by_project.setdefault(job.project_id, []).append(job_file)
+
+        export_entries_by_project: dict[str, list[tuple[Path, ExportStatus]]] = {}
+        for exp_dir, exp in self._list_export_entries_unlocked(limit=None):
+            export_entries_by_project.setdefault(exp.project_id, []).append((exp_dir, exp))
+
+        return job_paths_by_project, export_entries_by_project
+
     def list_projects(self) -> list[ProjectSummary]:
-        """Scan local timelines and export statuses, sorted newest created_at first."""
+        """Scan local timelines, jobs, and exports with disk usage, sorted newest created_at first."""
         with self._lock:
             if not self._config.projects_dir.exists():
                 return []
 
-            latest_export_by_project: dict[str, tuple[str, ExportState]] = {}
-            for exp in self._list_exports_unlocked(limit=None):
-                if exp.project_id not in latest_export_by_project:
-                    latest_export_by_project[exp.project_id] = (
-                        exp.export_id,
-                        exp.status,
-                    )
+            job_paths_by_project, export_entries_by_project = (
+                self._collect_project_indexes_unlocked()
+            )
 
             summaries: list[ProjectSummary] = []
             for proj_dir in self._config.projects_dir.iterdir():
@@ -208,31 +468,99 @@ class ProjectStore:
                 except Exception:
                     continue
 
-                latest_exp = latest_export_by_project.get(timeline.project.id)
-                real_photo_count = sum(
-                    1
-                    for scene in timeline.scenes
-                    if scene.selected_clip is not None
-                    and scene.selected_clip.media_type == "image"
-                )
-                needs_review_count = sum(
-                    1 for scene in timeline.scenes if scene.needs_review
-                )
                 summaries.append(
-                    ProjectSummary(
-                        id=timeline.project.id,
-                        name=timeline.project.name,
-                        created_at=timeline.project.created_at,
-                        updated_at=timeline.project.updated_at,
-                        duration_sec=timeline.project.audio.duration_sec,
-                        scene_count=len(timeline.scenes),
-                        real_photo_count=real_photo_count,
-                        needs_review_count=needs_review_count,
-                        format=timeline.settings.format,
-                        latest_export_id=latest_exp[0] if latest_exp else None,
-                        latest_export_status=latest_exp[1] if latest_exp else None,
+                    self._build_project_summary_unlocked(
+                        proj_dir=proj_dir,
+                        timeline=timeline,
+                        job_paths_by_project=job_paths_by_project,
+                        export_entries_by_project=export_entries_by_project,
                     )
                 )
 
             summaries.sort(key=lambda item: item.created_at, reverse=True)
             return summaries
+
+    def rename_project(self, project_id: str, new_name: str) -> Optional[ProjectSummary]:
+        """Atomically rename timeline.project.name and update updated_at, returning updated summary."""
+        safe_id = validate_project_id(project_id)
+        cleaned = new_name.strip()
+        if not cleaned:
+            raise ValueError("Project name must not be empty.")
+
+        with self._lock:
+            proj_dir = self._config.projects_dir / safe_id
+            tl_path = proj_dir / "timeline.json"
+            if not tl_path.is_file():
+                return None
+
+            raw = json.loads(tl_path.read_text(encoding="utf-8"))
+            timeline = Timeline.model_validate(raw)
+            updated_project = timeline.project.model_copy(
+                update={
+                    "name": cleaned,
+                    "updated_at": datetime.now(timezone.utc),
+                }
+            )
+            updated_timeline = timeline.model_copy(update={"project": updated_project})
+            _atomic_write_text(
+                tl_path,
+                json.dumps(updated_timeline.model_dump(mode="json"), indent=2) + "\n",
+            )
+
+            job_paths_by_project, export_entries_by_project = (
+                self._collect_project_indexes_unlocked()
+            )
+            return self._build_project_summary_unlocked(
+                proj_dir=proj_dir,
+                timeline=updated_timeline,
+                job_paths_by_project=job_paths_by_project,
+                export_entries_by_project=export_entries_by_project,
+            )
+
+    def delete_project(self, project_id: str) -> Optional[tuple[int, int]]:
+        """Permanently remove project dir, uploaded audio, jobs, exports, and ZIPs inside data_dir."""
+        safe_id = validate_project_id(project_id)
+        protected = self._protected_roots()
+
+        with self._lock:
+            proj_dir = self._config.projects_dir / safe_id
+            job_paths_by_project, export_entries_by_project = (
+                self._collect_project_indexes_unlocked()
+            )
+            linked_jobs = job_paths_by_project.get(safe_id, [])
+            linked_exports = export_entries_by_project.get(safe_id, [])
+
+            if not proj_dir.exists() and not linked_jobs and not linked_exports:
+                return None
+
+            raw_targets: list[Path] = []
+            if proj_dir.exists():
+                raw_targets.append(proj_dir)
+            raw_targets.extend(linked_jobs)
+            for exp_dir, exp in linked_exports:
+                raw_targets.append(exp_dir)
+                if exp.output_dir:
+                    raw_targets.append(Path(exp.output_dir))
+                if exp.zip_path:
+                    raw_targets.append(Path(exp.zip_path))
+
+            # Validate ALL deletion targets strictly inside data_dir before removing any file.
+            validated_targets: list[Path] = [
+                ensure_within_data_dir(
+                    target,
+                    self._config.data_dir,
+                    forbidden_roots=protected,
+                )
+                for target in raw_targets
+            ]
+            top_targets = _dedupe_top_level_paths(validated_targets)
+
+            freed_bytes = 0
+            for target in top_targets:
+                freed_bytes += safe_remove_path(
+                    target,
+                    data_dir=self._config.data_dir,
+                    forbidden_roots=protected,
+                )
+
+            return freed_bytes, len(linked_exports)

@@ -29,7 +29,7 @@ const PROVIDER_COLORS: Record<MediaProvider, string> = {
 };
 
 const PROVIDER_LABELS: Record<MediaProvider, string> = {
-  coverr: "Coverr",
+  coverr: "Videos by Coverr",
   pexels: "Pexels",
   pixabay: "Pixabay",
   openverse: "Openverse",
@@ -104,6 +104,13 @@ export function SceneCard({
       <blockquote className="mt-3 text-sm font-medium leading-relaxed text-slate-900 dark:text-slate-100">
         &ldquo;{scene.spoken_line}&rdquo;
       </blockquote>
+
+      {selected && scene.review_reason && (
+        <p className="mt-2 flex items-start gap-1.5 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          <span>{scene.review_reason}</span>
+        </p>
+      )}
 
       {swapOpen && scene.alternates.length > 0 && (
         <div className="glass-panel mt-3 space-y-2 p-3">

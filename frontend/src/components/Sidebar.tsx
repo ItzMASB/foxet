@@ -2,6 +2,7 @@ import {
   BookOpen,
   ClipboardCopy,
   Film,
+  FolderKanban,
   Moon,
   PlusCircle,
   Settings,
@@ -10,10 +11,17 @@ import {
 import type { ThemeMode } from "../hooks/useTheme";
 import { FoxetLogo } from "./FoxetLogo";
 
-export type ActiveNavView = "create" | "progress" | "editor" | "how_to_use";
+export type ActiveNavView =
+  | "create"
+  | "projects"
+  | "progress"
+  | "editor"
+  | "how_to_use"
+  | "settings";
 
 interface SidebarProps {
   activeView: ActiveNavView;
+  projectsCount: number;
   hasLoadedProject: boolean;
   hasActiveJob: boolean;
   theme: ThemeMode;
@@ -26,6 +34,7 @@ interface SidebarProps {
 
 export function Sidebar({
   activeView,
+  projectsCount,
   hasLoadedProject,
   hasActiveJob,
   theme,
@@ -68,6 +77,18 @@ export function Sidebar({
 
           <button
             type="button"
+            onClick={() => onNavigate("projects")}
+            className={navBtnClass(activeView === "projects")}
+          >
+            <FolderKanban className="h-4 w-4" />
+            <span>Projects</span>
+            <span className="ml-auto rounded-full bg-slate-900/10 px-2 py-0.5 text-[11px] font-semibold tabular-nums text-slate-700 dark:bg-white/10 dark:text-slate-200">
+              {projectsCount}
+            </span>
+          </button>
+
+          <button
+            type="button"
             disabled={!hasLoadedProject}
             onClick={() => {
               if (hasLoadedProject) {
@@ -95,7 +116,11 @@ export function Sidebar({
         <button
           type="button"
           onClick={onOpenSettings}
-          className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-sm font-medium text-slate-600 transition hover:bg-slate-200/60 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-white/10 dark:hover:text-white"
+          className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-sm font-medium transition ${
+            activeView === "settings"
+              ? "bg-amber-500/15 text-amber-800 shadow-sm dark:bg-amber-400/15 dark:text-amber-200"
+              : "text-slate-600 hover:bg-slate-200/60 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-white/10 dark:hover:text-white"
+          }`}
         >
           <Settings className="h-4 w-4" />
           <span>Settings</span>

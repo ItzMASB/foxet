@@ -81,6 +81,7 @@ class JobManager:
         self._media_search_service = media_search_service
         self._llm_router = llm_router or getattr(story_service, "_llm_router", None) or LLMRouter(config)
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._job_projects: dict[str, str] = {}
 
     def submit_job(
         self,
@@ -117,6 +118,7 @@ class JobManager:
         )
         self._project_store.save_job(job)
 
+        self._job_projects[job_id] = project_id
         task = asyncio.create_task(
             self._run_job(job_id=job_id, audio_path=audio_path, audio_ext=audio_ext),
             name=f"foxet-{job_id}",
@@ -130,6 +132,30 @@ class JobManager:
 
     def get_timeline(self, project_id: str) -> Optional[Timeline]:
         return self._project_store.load_timeline(project_id)
+
+    def has_active_job_for_project(self, project_id: str) -> bool:
+        """Return True if a background generation job for project_id is currently queued or running."""
+        for job_id, pid in self._job_projects.items():
+            if pid == project_id:
+                task = self._tasks.get(job_id)
+                if task is not None and not task.done():
+                    return True
+        for job in self._project_store.list_jobs(limit=200):
+            if job.project_id == project_id and job.status in {"queued", "running"}:
+                return True
+        return False
+
+    def evict_project(self, project_id: str) -> int:
+        """Remove finished/non-active job references for project_id from in-memory tracking."""
+        evicted = 0
+        for job_id in [jid for jid, pid in list(self._job_projects.items()) if pid == project_id]:
+            task = self._tasks.get(job_id)
+            if task is not None and not task.done():
+                continue
+            self._tasks.pop(job_id, None)
+            self._job_projects.pop(job_id, None)
+            evicted += 1
+        return evicted
 
     async def shutdown(self) -> None:
         """Cancel and await active background tasks on FastAPI shutdown."""

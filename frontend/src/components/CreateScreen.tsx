@@ -27,6 +27,7 @@ interface CreateScreenProps {
   openingProjectId: string | null;
   onRecheckFfmpeg: () => void;
   onOpenSettings: () => void;
+  onOpenProjects: () => void;
   onJobStarted: (job: JobStatus) => void;
   onOpenProject: (projectId: string) => void;
 }
@@ -56,6 +57,7 @@ export function CreateScreen({
   openingProjectId,
   onRecheckFfmpeg,
   onOpenSettings,
+  onOpenProjects,
   onJobStarted,
   onOpenProject,
 }: CreateScreenProps) {
@@ -397,54 +399,36 @@ export function CreateScreen({
       </form>
 
       {recentProjects.length > 0 && (
-        <section className="glass-card p-5">
-          <div className="mb-3 flex items-center justify-between">
-            <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              Recent Projects
-            </h2>
-            <span className="text-xs text-slate-500 dark:text-slate-400">
-              Click to reopen in Editor
+        <section className="glass-card flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              Recent Projects ({recentProjects.length})
             </span>
-          </div>
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-            {recentProjects.map((proj) => (
+            {recentProjects.slice(0, 3).map((proj) => (
               <button
                 key={proj.id}
                 type="button"
                 disabled={openingProjectId === proj.id}
                 onClick={() => onOpenProject(proj.id)}
-                className="glass-panel flex flex-col justify-between p-3.5 text-left transition hover:border-amber-500/50 disabled:opacity-60"
+                className="glass-panel inline-flex items-center gap-2 px-3 py-1.5 text-left text-xs font-medium text-slate-800 transition hover:border-amber-500/50 disabled:opacity-60 dark:text-slate-100"
               >
-                <div>
-                  <div className="flex items-start justify-between gap-2">
-                    <span className="line-clamp-1 text-sm font-semibold text-slate-900 dark:text-white">
-                      {proj.name}
-                    </span>
-                    <span className="shrink-0 rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-700 dark:bg-white/10 dark:text-slate-300">
-                      {proj.format}
-                    </span>
-                  </div>
-                  <div className="mt-1.5 flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                    <Clock className="h-3 w-3" />
-                    <span>{proj.duration_sec.toFixed(1)}s</span>
-                    <span>·</span>
-                    <span>{proj.scene_count} clips</span>
-                  </div>
-                </div>
-                <div className="mt-3 flex items-center justify-between text-[11px]">
-                  <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-300">
-                    <FolderOpen className="h-3 w-3" />
-                    <span>{openingProjectId === proj.id ? "Opening..." : "Open in Editor"}</span>
-                  </span>
-                  {proj.latest_export_status && (
-                    <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 capitalize text-emerald-700 dark:text-emerald-300">
-                      {proj.latest_export_status}
-                    </span>
-                  )}
-                </div>
+                <FolderOpen className="h-3.5 w-3.5 text-amber-600 dark:text-amber-300" />
+                <span className="max-w-[140px] truncate">{proj.name}</span>
+                <span className="inline-flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  <Clock className="h-3 w-3" />
+                  {proj.duration_sec.toFixed(1)}s
+                </span>
               </button>
             ))}
           </div>
+
+          <button
+            type="button"
+            onClick={onOpenProjects}
+            className="glass-btn shrink-0 px-3 py-1.5 text-xs font-semibold text-amber-700 dark:text-amber-300"
+          >
+            View all projects
+          </button>
         </section>
       )}
     </div>

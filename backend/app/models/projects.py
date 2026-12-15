@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Optional
+from typing import Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.models.exports import ExportState, FFmpegHealthReport
 from app.models.jobs import JobState
@@ -13,7 +13,7 @@ from app.models.timeline import VideoFormat, VisualScoringMode
 
 
 class ProjectSummary(BaseModel):
-    """Lightweight summary of a local project for reopening in the Editor."""
+    """Lightweight summary of a local project for browsing, disk inspection, and reopening."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -28,6 +28,10 @@ class ProjectSummary(BaseModel):
     format: VideoFormat
     latest_export_id: Optional[str] = None
     latest_export_status: Optional[ExportState] = None
+    export_count: int = Field(default=0, ge=0)
+    disk_size_bytes: int = Field(default=0, ge=0)
+    latest_export_zip_ready: bool = False
+    latest_zip_export_id: Optional[str] = None
 
 
 class ProjectListResponse(BaseModel):
@@ -36,6 +40,33 @@ class ProjectListResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     projects: list[ProjectSummary] = Field(default_factory=list)
+
+
+class ProjectRenameRequest(BaseModel):
+    """Request payload for PATCH /api/projects/{project_id}."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(..., min_length=1, max_length=200)
+
+    @field_validator("name")
+    @classmethod
+    def _validate_non_empty_name(cls, value: str) -> str:
+        trimmed = value.strip()
+        if not trimmed:
+            raise ValueError("Project name must not be empty or whitespace.")
+        return trimmed
+
+
+class ProjectDeleteResponse(BaseModel):
+    """Response returned by DELETE /api/projects/{project_id}."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    deleted: Literal[True] = True
+    project_id: str
+    freed_bytes: int = Field(..., ge=0)
+    deleted_export_count: int = Field(..., ge=0)
 
 
 class DiagnosticsJobEntry(BaseModel):

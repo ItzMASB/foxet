@@ -81,6 +81,7 @@ class ExportManager:
         self._benchmark_fn = benchmark_fn or benchmark_h264_encoders
         self._cached_health: Optional[FFmpegHealthReport] = None
         self._active_by_project: dict[str, str] = {}
+        self._export_projects: dict[str, str] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._cancel_events: dict[str, asyncio.Event] = {}
         self._active_procs: dict[str, asyncio.subprocess.Process] = {}
@@ -93,6 +94,38 @@ class ExportManager:
 
     def get_export(self, export_id: str) -> Optional[ExportStatus]:
         return self._project_store.load_export_status(export_id)
+
+    def has_active_export_for_project(self, project_id: str) -> bool:
+        """Return True if an export for project_id is currently queued or running."""
+        existing_export_id = self._active_by_project.get(project_id)
+        if existing_export_id is not None:
+            task = self._tasks.get(existing_export_id)
+            if task is not None and not task.done():
+                return True
+        for exp in self._project_store.list_exports(limit=200):
+            if exp.project_id == project_id and exp.status in {"queued", "running"}:
+                return True
+        return False
+
+    def evict_project(self, project_id: str) -> int:
+        """Remove finished export records for project_id from in-memory tracking dicts."""
+        evicted = 0
+        active_id = self._active_by_project.get(project_id)
+        if active_id is not None:
+            active_task = self._tasks.get(active_id)
+            if active_task is None or active_task.done():
+                self._active_by_project.pop(project_id, None)
+
+        for exp_id in [eid for eid, pid in list(self._export_projects.items()) if pid == project_id]:
+            task = self._tasks.get(exp_id)
+            if task is not None and not task.done():
+                continue
+            self._tasks.pop(exp_id, None)
+            self._cancel_events.pop(exp_id, None)
+            self._active_procs.pop(exp_id, None)
+            self._export_projects.pop(exp_id, None)
+            evicted += 1
+        return evicted
 
     def start_export(self, project_id: str, request: ExportRequest) -> ExportStatus:
         """Validate project timeline, guard concurrency per project_id, and start async export."""
@@ -141,6 +174,7 @@ class ExportManager:
         cancel_event = asyncio.Event()
         self._cancel_events[export_id] = cancel_event
         self._active_by_project[project_id] = export_id
+        self._export_projects[export_id] = project_id
 
         task = asyncio.create_task(
             self._run_export(export_id=export_id, timeline=timeline),

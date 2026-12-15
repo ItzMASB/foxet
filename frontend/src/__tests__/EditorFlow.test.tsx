@@ -350,4 +350,34 @@ describe("EditorScreen swap, auto-save before Export, cancel, and Build ZIP", ()
       screen.getByText(/All 3 candidate\(s\) scored below visual relevance threshold/i)
     ).toBeInTheDocument();
   });
+
+  it("displays timeline warnings banner, story_theme pill, scoring badge, and Videos by Coverr attribution", () => {
+    const timeline = makeTimeline();
+    timeline.metadata.visual_scoring_mode = "gemini_vision";
+    timeline.metadata.story_theme = "orbital pioneer missions";
+    timeline.metadata.warnings = [
+      "AI slot Google Gemini #1 (gemini) cooling down: 429 quota exceeded.",
+      "Coverr quota paused after rate limit; using Pixabay and archives.",
+    ];
+    timeline.scenes[0].review_reason = "Low visual confidence; confirm framing.";
+
+    render(
+      <EditorScreen
+        timeline={timeline}
+        onTimelineUpdated={vi.fn()}
+        onNotify={vi.fn()}
+      />
+    );
+
+    const banner = screen.getByTestId("timeline-warnings-banner");
+    expect(banner).toBeInTheDocument();
+    expect(banner).toHaveTextContent(/Pipeline warnings \(2\)/i);
+    expect(banner).toHaveTextContent(/Google Gemini #1/i);
+    expect(banner).toHaveTextContent(/Coverr quota paused/i);
+
+    expect(screen.getByText("Theme: orbital pioneer missions")).toBeInTheDocument();
+    expect(screen.getByText("Scoring: AI Vision")).toBeInTheDocument();
+    expect(screen.getByText("Videos by Coverr")).toBeInTheDocument();
+    expect(screen.getByText(/Low visual confidence; confirm framing/i)).toBeInTheDocument();
+  });
 });

@@ -63,6 +63,8 @@ const SAMPLE_RECENT: ProjectSummary = {
   format: "16:9",
   latest_export_id: "exp_1",
   latest_export_status: "completed",
+  export_count: 1,
+  disk_size_bytes: 102400,
 };
 
 const SAMPLE_TIMELINE: Timeline = {

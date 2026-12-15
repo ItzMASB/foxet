@@ -1,4 +1,11 @@
-import { Cpu, Film, KeyRound, Sparkles } from "lucide-react";
+import {
+  Cpu,
+  ExternalLink,
+  FolderOutput,
+  KeyRound,
+  Settings,
+  Sparkles,
+} from "lucide-react";
 
 interface HowToUseScreenProps {
   onOpenSettings: () => void;
@@ -7,141 +14,218 @@ interface HowToUseScreenProps {
 export function HowToUseScreen({ onOpenSettings }: HowToUseScreenProps) {
   return (
     <div className="mx-auto max-w-4xl space-y-6">
-      <div className="glass-card p-6">
+      <div className="glass-card p-6 sm:p-8">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
-            <h2 className="text-xl font-bold text-slate-900 dark:text-white">
+            <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
               How to use Foxet
-            </h2>
+            </h1>
             <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">
-              Everything runs locally on <span className="font-mono">127.0.0.1</span>.
-              Only your final script queries and media searches touch external APIs.
+              Turn raw voiceovers into organized, commercial-safe, editor-ready
+              B-roll packs right on your machine.
             </p>
           </div>
           <button
             type="button"
             onClick={onOpenSettings}
-            className="rounded-xl bg-gradient-to-r from-amber-500 to-rose-500 px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:opacity-95"
+            className="glass-btn inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold"
           >
-            Configure API Keys
+            <Settings className="h-3.5 w-3.5" />
+            <span>Open Settings</span>
           </button>
         </div>
       </div>
 
-      <div className="grid gap-4 md:grid-cols-2">
-        <div className="glass-card space-y-3 p-5">
-          <div className="flex items-center gap-2.5 text-amber-600 dark:text-amber-300">
-            <KeyRound className="h-5 w-5" />
-            <h3 className="font-semibold text-slate-900 dark:text-white">
-              1. Free API Keys (Optional &amp; Stock)
-            </h3>
-          </div>
-          <ul className="space-y-2 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-            <li>
-              <strong className="text-slate-900 dark:text-white">Pexels:</strong>{" "}
-              Request a free key at{" "}
-              <a
-                href="https://www.pexels.com/api/"
-                target="_blank"
-                rel="noreferrer"
-                className="text-amber-600 underline dark:text-amber-300"
-              >
-                pexels.com/api
-              </a>{" "}
-              for HD commercial-safe stock videos.
-            </li>
-            <li>
-              <strong className="text-slate-900 dark:text-white">Pixabay:</strong>{" "}
-              Grab a free key at{" "}
-              <a
-                href="https://pixabay.com/api/docs/"
-                target="_blank"
-                rel="noreferrer"
-                className="text-amber-600 underline dark:text-amber-300"
-              >
-                pixabay.com/api/docs
-              </a>{" "}
-              for parallel video coverage.
-            </li>
-            <li>
-              <strong className="text-slate-900 dark:text-white">Google Gemini:</strong>{" "}
-              Create a free key in{" "}
-              <a
-                href="https://aistudio.google.com/apikey"
-                target="_blank"
-                rel="noreferrer"
-                className="text-amber-600 underline dark:text-amber-300"
-              >
-                Google AI Studio
-              </a>
-              . If omitted, Foxet automatically uses local keyword extraction.
-            </li>
-            <li>
-              <strong className="text-slate-900 dark:text-white">Real Photos:</strong>{" "}
-              Wikipedia, Wikimedia Commons, Openverse, and NASA are queried automatically for real people, landmarks, and historical events—no key required.
-            </li>
-          </ul>
+      {/* Step 1: Stock Media & Photo Archives */}
+      <section className="glass-card space-y-4 p-6">
+        <div className="flex items-center gap-2.5">
+          <KeyRound className="h-5 w-5 text-amber-500" />
+          <h2 className="text-base font-bold text-slate-900 dark:text-white">
+            1. Stock Video &amp; Real Photo Archive Keys
+          </h2>
         </div>
 
-        <div className="glass-card space-y-3 p-5">
-          <div className="flex items-center gap-2.5 text-sky-600 dark:text-sky-300">
-            <Sparkles className="h-5 w-5" />
-            <h3 className="font-semibold text-slate-900 dark:text-white">
-              2. Full vs. Lite Visual Scoring
-            </h3>
-          </div>
-          <div className="space-y-2 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-            <p>
-              <strong className="text-slate-900 dark:text-white">Lite Mode (Default):</strong>{" "}
-              Scores candidates instantaneously using aspect ratio fit, resolution, clip duration, entity focus, and semantic keyword overlap. Zero extra weights needed.
-            </p>
-            <p>
-              <strong className="text-slate-900 dark:text-white">Full Mode:</strong>{" "}
-              Runs a local OpenCLIP vision-language model on candidate thumbnails to judge visual relevance against your spoken line. Install with{" "}
-              <code className="rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-[11px] dark:bg-white/10">
-                pip install -e &quot;.[full]&quot;
-              </code>
-              . If weights are unavailable, Foxet gracefully falls back to Lite mode.
-            </p>
-          </div>
-        </div>
-      </div>
-
-      <div className="glass-card space-y-4 p-5">
-        <div className="flex items-center gap-2.5 text-emerald-600 dark:text-emerald-300">
-          <Film className="h-5 w-5" />
-          <h3 className="font-semibold text-slate-900 dark:text-white">
-            3. Importing Your Export Folder into Your Video Editor
-          </h3>
-        </div>
-        <p className="text-xs text-slate-600 dark:text-slate-300">
-          Every export writes pre-cut aspect-matched clips (<span className="font-mono">001.mp4, 002.mp4, ...</span>), your original voiceover audio, word-synced <span className="font-mono">captions.srt</span>, <span className="font-mono">timeline.fcpxml</span>, and <span className="font-mono">CREDITS.txt</span>.
+        <p className="text-sm text-slate-600 dark:text-slate-300">
+          Foxet strictly filters out non-commercial licenses, AI-generated stock
+          slop, and low-res uploads. Openverse, Wikimedia Commons, Wikipedia, and
+          NASA Image Library work automatically with no keys. Add free keys in{" "}
+          <strong>Settings</strong> to unlock HD video search and museum
+          archives:
         </p>
-        <div className="grid gap-3 md:grid-cols-3">
-          <div className="glass-panel p-3.5 text-xs">
-            <p className="font-semibold text-slate-900 dark:text-white">DaVinci Resolve</p>
-            <p className="mt-1 text-slate-600 dark:text-slate-400">
-              Choose <strong>File → Import → Timeline</strong> and select <span className="font-mono">timeline.fcpxml</span>. Drop <span className="font-mono">captions.srt</span> onto a subtitle track.
+
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div className="glass-panel p-4">
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+              Pixabay API Key (HD Video + Photos)
+            </h3>
+            <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+              Free commercial-safe HD stock film clips and photos. Sign in and
+              copy your key from the Pixabay API docs.
+            </p>
+            <a
+              href="https://pixabay.com/api/docs/"
+              target="_blank"
+              rel="noreferrer"
+              className="mt-2 inline-flex items-center gap-1 text-xs font-medium text-amber-700 hover:underline dark:text-amber-300"
+            >
+              <span>pixabay.com/api/docs</span>
+              <ExternalLink className="h-3 w-3" />
+            </a>
+          </div>
+
+          <div className="glass-panel p-4">
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+              Coverr API Key (HD Curated Video)
+            </h3>
+            <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+              Request a free developer key (50 requests/hour free tier) for
+              cinematic real-world footage with zero AI clips.
+            </p>
+            <a
+              href="https://coverr.co/developers"
+              target="_blank"
+              rel="noreferrer"
+              className="mt-2 inline-flex items-center gap-1 text-xs font-medium text-amber-700 hover:underline dark:text-amber-300"
+            >
+              <span>coverr.co/developers</span>
+              <ExternalLink className="h-3 w-3" />
+            </a>
+          </div>
+
+          <div className="glass-panel p-4">
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+              Smithsonian Open Access (Optional)
+            </h3>
+            <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+              CC0 public-domain museum artifacts, science specimens, and
+              historical photography using a free api.data.gov key.
+            </p>
+            <a
+              href="https://api.data.gov/signup/"
+              target="_blank"
+              rel="noreferrer"
+              className="mt-2 inline-flex items-center gap-1 text-xs font-medium text-amber-700 hover:underline dark:text-amber-300"
+            >
+              <span>api.data.gov/signup</span>
+              <ExternalLink className="h-3 w-3" />
+            </a>
+          </div>
+
+          <div className="glass-panel p-4">
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+              Europeana Archive (Optional)
+            </h3>
+            <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+              Open-licensed European heritage photographs and editorial records
+              via a free Europeana wskey.
+            </p>
+            <a
+              href="https://pro.europeana.eu/page/get-api"
+              target="_blank"
+              rel="noreferrer"
+              className="mt-2 inline-flex items-center gap-1 text-xs font-medium text-amber-700 hover:underline dark:text-amber-300"
+            >
+              <span>pro.europeana.eu/page/get-api</span>
+              <ExternalLink className="h-3 w-3" />
+            </a>
+          </div>
+        </div>
+      </section>
+
+      {/* Step 2: Multi-Failover AI & Visual Scoring */}
+      <section className="glass-card space-y-4 p-6">
+        <div className="flex items-center gap-2.5">
+          <Sparkles className="h-5 w-5 text-amber-500" />
+          <h2 className="text-base font-bold text-slate-900 dark:text-white">
+            2. Multi-Failover AI Keys &amp; Visual Verification
+          </h2>
+        </div>
+
+        <p className="text-sm leading-relaxed text-slate-600 dark:text-slate-300">
+          Foxet supports 7 prioritized AI slots so one rate limit never stalls a
+          long script. Add up to 4 <strong>Google Gemini</strong> keys (from{" "}
+          <a
+            href="https://aistudio.google.com/apikey"
+            target="_blank"
+            rel="noreferrer"
+            className="font-medium text-amber-700 hover:underline dark:text-amber-300"
+          >
+            aistudio.google.com/apikey
+          </a>
+          ) alongside <strong>OpenRouter</strong>, <strong>Groq</strong>, or a
+          local <strong>Ollama</strong> server, reorder priorities in Settings,
+          and click <strong>Test</strong> to verify any slot before generating.
+        </p>
+
+        <div className="grid gap-3 sm:grid-cols-3">
+          <div className="glass-panel p-4">
+            <h3 className="flex items-center gap-1.5 text-sm font-semibold text-slate-900 dark:text-white">
+              <Sparkles className="h-4 w-4 text-amber-500" />
+              <span>AI Vision (Recommended)</span>
+            </h3>
+            <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+              Inspects candidate thumbnails via your enabled Gemini or OpenRouter
+              vision slot to reject AI-looking or off-topic clips automatically.
             </p>
           </div>
-          <div className="glass-panel p-3.5 text-xs">
-            <p className="font-semibold text-slate-900 dark:text-white">Adobe Premiere Pro</p>
-            <p className="mt-1 text-slate-600 dark:text-slate-400">
-              Use <strong>File → Import</strong> on <span className="font-mono">timeline.fcpxml</span> (or drag the numbered <span className="font-mono">001.mp4+</span> folder into a sequence) and import <span className="font-mono">captions.srt</span>.
+          <div className="glass-panel p-4">
+            <h3 className="flex items-center gap-1.5 text-sm font-semibold text-slate-900 dark:text-white">
+              <Cpu className="h-4 w-4 text-amber-500" />
+              <span>Local OpenCLIP (Full)</span>
+            </h3>
+            <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+              Scores candidate frames offline on your CPU/GPU when optional{" "}
+              <code>.[full]</code> weights are installed.
             </p>
           </div>
-          <div className="glass-panel p-3.5 text-xs">
-            <p className="font-semibold text-slate-900 dark:text-white">CapCut Desktop</p>
-            <p className="mt-1 text-slate-600 dark:text-slate-400">
-              Select all numbered <span className="font-mono">001.mp4+</span> clips in order onto the main track, add your narration audio below, and import <span className="font-mono">captions.srt</span> via Text → Local Captions.
+          <div className="glass-panel p-4">
+            <h3 className="flex items-center gap-1.5 text-sm font-semibold text-slate-900 dark:text-white">
+              <Cpu className="h-4 w-4 text-slate-500" />
+              <span>Metadata Only (Lite)</span>
+            </h3>
+            <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+              Zero-weight theme &amp; tag scoring — instant even with no GPU or
+              vision API credits.
             </p>
           </div>
         </div>
-        <div className="flex items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
-          <Cpu className="h-3.5 w-3.5" />
-          <span>FFmpeg encoder rankings are benchmarked once on your hardware and cached locally for 7 days.</span>
+      </section>
+
+      {/* Step 3: Importing into CapCut, DaVinci Resolve, & Premiere */}
+      <section className="glass-card space-y-3 p-6">
+        <div className="flex items-center gap-2.5">
+          <FolderOutput className="h-5 w-5 text-amber-500" />
+          <h2 className="text-base font-bold text-slate-900 dark:text-white">
+            3. Importing into CapCut, DaVinci Resolve, &amp; Premiere Pro
+          </h2>
         </div>
-      </div>
+
+        <p className="text-sm text-slate-600 dark:text-slate-300">
+          Every completed export is organized cleanly for drag-and-drop editing
+          (and preserved inside the downloadable ZIP):
+        </p>
+
+        <ul className="list-disc space-y-1.5 pl-5 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+          <li>
+            <strong>CapCut Desktop:</strong> Import the <code>clips/</code>{" "}
+            folder (<code>001.mp4</code>, <code>002.mp4</code>, &hellip; sorted
+            in exact spoken order) onto the main video track, drop the file in{" "}
+            <code>audio/</code> underneath, and go to{" "}
+            <em>Text &rarr; Local Captions &rarr; Import</em> to load{" "}
+            <code>captions.srt</code>.
+          </li>
+          <li>
+            <strong>DaVinci Resolve &amp; Adobe Premiere Pro:</strong> Use{" "}
+            <em>File &rarr; Import &rarr; Timeline &rarr; XML</em> and pick{" "}
+            <code>timeline.fcpxml</code> to open synced tracks automatically.
+          </li>
+          <li>
+            <strong>CREDITS.txt:</strong> Ready-to-paste creator, license, and
+            source attributions (including Videos by Coverr and Wikimedia/NASA
+            credits).
+          </li>
+        </ul>
+      </section>
     </div>
   );
 }

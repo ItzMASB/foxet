@@ -7,10 +7,14 @@ import type {
   GenerationSettings,
   JobCreateResponse,
   JobStatus,
+  ProjectDeleteResponse,
   ProjectListResponse,
+  ProjectRenameRequest,
   ProjectSummary,
   SettingsResponse,
   SettingsUpdateRequest,
+  TestAIProviderRequest,
+  TestAIProviderResponse,
   Timeline,
 } from "../types/contract";
 
@@ -190,4 +194,65 @@ export async function buildExportZip(
 
 export function getExportZipDownloadUrl(exportId: string): string {
   return `/api/exports/${encodeURIComponent(exportId)}/zip`;
+}
+
+async function parseErrorDetail(response: Response, fallback: string): Promise<string> {
+  try {
+    const body = (await response.json()) as { detail?: unknown; message?: unknown };
+    if (typeof body.detail === "string" && body.detail.trim()) {
+      return body.detail;
+    }
+    if (typeof body.message === "string" && body.message.trim()) {
+      return body.message;
+    }
+  } catch {
+    // Non-JSON error body
+  }
+  return `${fallback} (HTTP ${response.status})`;
+}
+
+export async function renameProject(
+  projectId: string,
+  name: string,
+): Promise<ProjectSummary> {
+  const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name } satisfies ProjectRenameRequest),
+  });
+  if (!response.ok) {
+    throw new Error(await parseErrorDetail(response, "Failed to rename project"));
+  }
+  return (await response.json()) as ProjectSummary;
+}
+
+export async function deleteProject(
+  projectId: string,
+): Promise<ProjectDeleteResponse> {
+  const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}`, {
+    method: "DELETE",
+  });
+  if (!response.ok) {
+    throw new Error(await parseErrorDetail(response, "Failed to delete project"));
+  }
+  return (await response.json()) as ProjectDeleteResponse;
+}
+
+export async function testAiSlot(
+  slotId: string,
+  payload?: TestAIProviderRequest,
+): Promise<TestAIProviderResponse> {
+  const hasPayload = payload && Object.keys(payload).length > 0;
+  const response = await fetch(
+    `/api/settings/test-ai/${encodeURIComponent(slotId)}`,
+    {
+      method: "POST",
+      headers: hasPayload ? { "Content-Type": "application/json" } : undefined,
+      body: hasPayload ? JSON.stringify(payload) : undefined,
+    },
+  );
+  if (!response.ok) {
+    throw new Error(await parseErrorDetail(response, "Failed to test AI provider"));
+  }
+  return (await response.json()) as TestAIProviderResponse;
 }

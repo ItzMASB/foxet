@@ -333,6 +333,20 @@ class LLMRouter:
         if slot is None:
             raise KeyError(slot_id)
 
+        has_model_override = override is not None and "model" in override.model_fields_set
+        has_url_override = override is not None and "base_url" in override.model_fields_set
+
+        resolved_model = (
+            ((override.model or "").strip() or None)
+            if has_model_override
+            else slot.model
+        )
+        resolved_base_url = (
+            ((override.base_url or "").strip() or (DEFAULT_OLLAMA_BASE_URL if slot.provider == "ollama" else None))
+            if has_url_override
+            else slot.base_url
+        )
+
         merged_slot = StoredAIProviderSlot(
             id=slot.id,
             name=slot.name,
@@ -344,16 +358,8 @@ class LLMRouter:
                 if override and override.api_key is not None and override.api_key.strip()
                 else slot.api_key
             ),
-            model=(
-                override.model.strip()
-                if override and override.model is not None and override.model.strip()
-                else slot.model
-            ),
-            base_url=(
-                override.base_url.strip()
-                if override and override.base_url is not None and override.base_url.strip()
-                else slot.base_url
-            ),
+            model=resolved_model,
+            base_url=resolved_base_url,
         )
 
         if merged_slot.provider != "ollama" and not (merged_slot.api_key or "").strip():

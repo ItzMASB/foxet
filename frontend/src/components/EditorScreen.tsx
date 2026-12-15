@@ -9,6 +9,7 @@ import {
   Save,
   SlidersHorizontal,
   XCircle,
+  AlertTriangle,
 } from "lucide-react";
 import {
   buildExportZip,
@@ -263,6 +264,28 @@ export function EditorScreen({
 
   return (
     <div className="mx-auto grid max-w-6xl gap-6 lg:grid-cols-[340px_1fr] lg:items-start">
+      {draft.metadata.warnings.length > 0 && (
+        <section
+          role="alert"
+          data-testid="timeline-warnings-banner"
+          className="glass-card border-amber-500/40 bg-amber-500/10 p-4 lg:col-span-2"
+        >
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-300" />
+            <div className="space-y-1 text-xs text-amber-900 dark:text-amber-100">
+              <p className="font-semibold">
+                Pipeline warnings ({draft.metadata.warnings.length})
+              </p>
+              <ul className="list-disc space-y-0.5 pl-4">
+                {draft.metadata.warnings.map((warning, idx) => (
+                  <li key={`${idx}-${warning}`}>{warning}</li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        </section>
+      )}
+
       <div className="space-y-4 lg:sticky lg:top-6">
         <section className="glass-card space-y-4 p-5">
           <div>
@@ -277,6 +300,21 @@ export function EditorScreen({
               {draft.settings.format} · {draft.settings.pace} ·{" "}
               {draft.settings.hook} · {draft.metadata.visual_scoring_mode} mode
             </p>
+            <div className="mt-2 flex flex-wrap items-center gap-1.5">
+              {draft.metadata.story_theme && (
+                <span className="rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-amber-800 dark:bg-amber-400/15 dark:text-amber-300">
+                  Theme: {draft.metadata.story_theme}
+                </span>
+              )}
+              <span className="rounded-full bg-slate-900/10 px-2.5 py-0.5 text-[11px] font-semibold text-slate-700 dark:bg-white/10 dark:text-slate-200">
+                Scoring:{" "}
+                {draft.metadata.visual_scoring_mode === "gemini_vision"
+                  ? "AI Vision"
+                  : draft.metadata.visual_scoring_mode === "full"
+                    ? "OpenCLIP"
+                    : "Lite"}
+              </span>
+            </div>
           </div>
 
           <div className="grid grid-cols-3 gap-2">

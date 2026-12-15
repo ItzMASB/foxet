@@ -140,6 +140,10 @@ export interface ProjectSummary {
   format: VideoFormat;
   latest_export_id: string | null;
   latest_export_status: ExportState | null;
+  export_count: number;
+  disk_size_bytes: number;
+  latest_export_zip_ready?: boolean;
+  latest_zip_export_id?: string | null;
 }
 
 export interface ProjectListResponse {
@@ -196,6 +200,7 @@ export interface SettingsUpdateRequest {
   pixabay_api_key?: string | null;
   smithsonian_api_key?: string | null;
   europeana_api_key?: string | null;
+  ai_providers?: AIProviderSlotUpdate[];
   gemini_api_key?: string | null;
   gemini_model?: string | null;
   visual_scoring_mode?: VisualScoringMode | null;
@@ -291,4 +296,40 @@ export interface ExportZipResponse {
   zip_ready: boolean;
   zip_path: string;
   size_bytes: number;
+}
+
+export interface AIProviderSlotUpdate {
+  id: string;
+  name?: string;
+  enabled?: boolean;
+  priority?: number;
+  api_key?: string | null;
+  model?: string | null;
+  base_url?: string | null;
+}
+
+export interface TestAIProviderRequest {
+  api_key?: string | null;
+  model?: string | null;
+  base_url?: string | null;
+}
+
+export interface TestAIProviderResponse {
+  ok: boolean;
+  slot_id: string;
+  provider: AIProviderType;
+  model: string;
+  latency_ms: number;
+  message: string;
+}
+
+export interface ProjectRenameRequest {
+  name: string;
+}
+
+export interface ProjectDeleteResponse {
+  deleted: boolean;
+  project_id: string;
+  freed_bytes: number;
+  deleted_export_count: number;
 }
