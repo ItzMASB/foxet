@@ -1,10 +1,12 @@
-"""Asynchronous export creation, polling, cancellation, and explicit ZIP build routes."""
+"""Asynchronous export creation, polling, cancellation, and explicit ZIP build/download routes."""
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, Body, HTTPException, Request, status
+from fastapi.responses import FileResponse
 
 from app.models.exports import (
     ExportCreateResponse,
@@ -85,3 +87,32 @@ def build_export_zip(export_id: str, request: Request) -> ExportZipResponse:
             status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),
         ) from exc
+
+
+@router.get("/api/exports/{export_id}/zip")
+def download_export_zip(export_id: str, request: Request) -> FileResponse:
+    """Stream the built export ZIP archive for browser download."""
+    export_status = request.app.state.export_manager.get_export(export_id)
+    if export_status is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Export '{export_id}' not found.",
+        )
+    if (
+        not export_status.zip_ready
+        or not export_status.zip_path
+        or not Path(export_status.zip_path).is_file()
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=(
+                f"Export ZIP for '{export_id}' has not been built yet; "
+                "call POST /api/exports/{export_id}/zip first."
+            ),
+        )
+    zip_file = Path(export_status.zip_path)
+    return FileResponse(
+        path=zip_file,
+        media_type="application/zip",
+        filename=zip_file.name,
+    )

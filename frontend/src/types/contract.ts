@@ -121,6 +121,24 @@ export interface Timeline {
   metadata: TimelineMetadata;
 }
 
+export interface ProjectSummary {
+  id: string;
+  name: string;
+  created_at: string;
+  updated_at: string;
+  duration_sec: number;
+  scene_count: number;
+  real_photo_count: number;
+  needs_review_count: number;
+  format: VideoFormat;
+  latest_export_id: string | null;
+  latest_export_status: ExportState | null;
+}
+
+export interface ProjectListResponse {
+  projects: ProjectSummary[];
+}
+
 export interface ApiKeyStatus {
   configured: boolean;
   masked: string | null;

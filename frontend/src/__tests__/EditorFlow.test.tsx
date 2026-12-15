@@ -1,0 +1,326 @@
+import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { EditorScreen } from "../components/EditorScreen";
+import type { ExportStatus, MediaClip, Timeline } from "../types/contract";
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function makeClip(
+  provider: "pexels" | "pixabay" | "wikimedia",
+  id: string,
+  score: number,
+  mediaType: "video" | "image" = "video"
+): MediaClip {
+  const isImage = mediaType === "image";
+  return {
+    id: `${provider}:${id}`,
+    provider,
+    provider_id: id,
+    media_type: mediaType,
+    title: `Sample ${id}`,
+    video_url: isImage ? null : `https://cdn.example.com/${id}.mp4`,
+    image_url: isImage ? `https://cdn.example.com/${id}.jpg` : null,
+    preview_url: isImage ? `https://cdn.example.com/${id}.jpg` : `https://cdn.example.com/${id}_sm.mp4`,
+    thumbnail_url: `https://cdn.example.com/${id}_thumb.jpg`,
+    duration_sec: isImage ? null : 12.0,
+    trim_start_sec: 0.0,
+    width: 1920,
+    height: 1080,
+    aspect_ratio: 1.7778,
+    match_score: score,
+    visual_score: null,
+    attribution: {
+      provider,
+      creator_name: `Creator ${id}`,
+      creator_url: null,
+      source_url: `https://example.com/item/${id}`,
+      license: provider === "pexels" ? "Pexels License" : "CC-BY 4.0",
+    },
+  };
+}
+
+function makeTimeline(): Timeline {
+  const primary = makeClip("pexels", "101", 0.72, "video");
+  const alt = makeClip("pixabay", "202", 0.91, "video");
+  const photo = makeClip("wikimedia", "303", 0.89, "image");
+  return {
+    schema_version: "1.1.0",
+    project: {
+      id: "proj_ed_1",
+      name: "Editor Demo",
+      created_at: "2026-12-15T18:00:00Z",
+      updated_at: "2026-12-15T18:00:00Z",
+      audio: { filename: "narration.wav", path: "source.wav", duration_sec: 4.0, language: "en" },
+      full_transcript: "First scene narration. Second scene Apollo photo.",
+    },
+    settings: { format: "16:9", pace: "balanced", hook: "punchy_30s" },
+    scenes: [
+      {
+        id: "scene_001",
+        index: 0,
+        start_sec: 0.0,
+        end_sec: 2.0,
+        duration_sec: 2.0,
+        is_hook: true,
+        spoken_line: "First scene narration.",
+        words: [],
+        visual_query: "first scene",
+        visual_query_source: "gemini",
+        visual_keywords: ["first", "scene"],
+        prefers_real_photo: false,
+        entity_focus: null,
+        selected_clip: primary,
+        alternates: [alt],
+        match_score: primary.match_score,
+        source_attribution: primary.attribution,
+        needs_review: true,
+      },
+      {
+        id: "scene_002",
+        index: 1,
+        start_sec: 2.0,
+        end_sec: 4.0,
+        duration_sec: 2.0,
+        is_hook: true,
+        spoken_line: "Second scene Apollo photo.",
+        words: [],
+        visual_query: "Apollo 11",
+        visual_query_source: "fallback",
+        visual_keywords: ["apollo"],
+        prefers_real_photo: true,
+        entity_focus: "Apollo",
+        selected_clip: photo,
+        alternates: [],
+        match_score: photo.match_score,
+        source_attribution: photo.attribution,
+        needs_review: false,
+      },
+    ],
+    metadata: {
+      job_id: "job_ed_1",
+      whisper_model: "base",
+      story_engine: "gemini",
+      gemini_model: "gemini-3.5-flash-lite",
+      visual_scoring_mode: "lite",
+      providers_queried: ["pexels", "pixabay", "wikimedia"],
+      warnings: [],
+    },
+  };
+}
+
+describe("EditorScreen swap, auto-save before Export, cancel, and Build ZIP", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("swaps alternate, saves edits, auto-saves before Export, copies path, and builds downloadable ZIP", async () => {
+    const timeline = makeTimeline();
+    let putCalls = 0;
+    let exportCalls = 0;
+
+    const runningExport: ExportStatus = {
+      export_id: "exp_100",
+      project_id: "proj_ed_1",
+      project_name: "Editor Demo",
+      status: "running",
+      resolution_preset: "1080p",
+      fps: 30,
+      total_clips: 2,
+      completed_clips: 1,
+      failed_clips: 0,
+      black_filler_count: 0,
+      progress_percent: 45,
+      eta_sec: 1.5,
+      current_scene_id: "scene_002",
+      active_encoder: "libx264",
+      encoder_rankings: ["libx264"],
+      encoder_failures: {},
+      dropped_encoders: [],
+      output_dir: "/tmp/foxet/exports/exp_100/output",
+      artifacts: [],
+      zip_ready: false,
+      zip_path: null,
+      warnings: [],
+      error: null,
+      created_at: "2026-12-15T18:05:00Z",
+      updated_at: "2026-12-15T18:05:01Z",
+      completed_at: null,
+    };
+
+    const completedExport: ExportStatus = {
+      ...runningExport,
+      status: "completed",
+      completed_clips: 2,
+      progress_percent: 100,
+      eta_sec: 0,
+      artifacts: ["001.mp4", "002.mp4", "captions.srt", "timeline.fcpxml", "CREDITS.txt"],
+      completed_at: "2026-12-15T18:05:03Z",
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/api/projects/proj_ed_1/timeline" && init?.method === "PUT") {
+        putCalls += 1;
+        const parsed = JSON.parse(String(init.body)) as Timeline;
+        return jsonResponse(parsed);
+      }
+      if (url === "/api/projects/proj_ed_1/export" && init?.method === "POST") {
+        exportCalls += 1;
+        return jsonResponse({ export: runningExport }, 202);
+      }
+      if (url === "/api/exports/exp_100") {
+        return jsonResponse(completedExport);
+      }
+      if (url === "/api/exports/exp_100/zip" && init?.method === "POST") {
+        return jsonResponse({
+          export_id: "exp_100",
+          zip_ready: true,
+          zip_path: "/tmp/foxet/exports/exp_100/Editor_Demo_exp_100.zip",
+          size_bytes: 2048,
+        });
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    });
+
+    const onTimelineUpdated = vi.fn();
+    const onNotify = vi.fn();
+    const user = userEvent.setup();
+    const writeTextSpy = vi
+      .spyOn(navigator.clipboard, "writeText")
+      .mockResolvedValue(undefined);
+
+    render(
+      <EditorScreen
+        timeline={timeline}
+        onTimelineUpdated={onTimelineUpdated}
+        onNotify={onNotify}
+      />
+    );
+
+    expect(screen.getByText("Your video is ready")).toBeInTheDocument();
+    expect(screen.getByText("MATCH 0.72")).toBeInTheDocument();
+
+    // Swap alternate on scene 1.
+    await user.click(screen.getByRole("button", { name: /Swap Alternate \(1\)/i }));
+    await user.click(screen.getByRole("button", { name: /Sample 202/i }));
+    expect(screen.getByText("MATCH 0.91")).toBeInTheDocument();
+    expect(screen.getByText("Unsaved edits")).toBeInTheDocument();
+
+    // Save edits explicitly first.
+    await user.click(screen.getByRole("button", { name: /Save edits/i }));
+    await waitFor(() => expect(putCalls).toBe(1));
+
+    // Edit trim_start_sec so edits are unsaved again, then click Export -> must auto-save BEFORE starting export.
+    const trimInput = screen.getByLabelText("Trim start (sec):");
+    await user.clear(trimInput);
+    await user.type(trimInput, "1.5");
+    expect(screen.getByText("Unsaved edits")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Export" }));
+    await waitFor(() => expect(putCalls).toBe(2));
+    await waitFor(() => expect(exportCalls).toBe(1));
+
+    // Wait for polled export completion, copy path, and build ZIP.
+    await waitFor(
+      () => expect(screen.getByRole("button", { name: /Build ZIP/i })).toBeInTheDocument(),
+      { timeout: 3000 }
+    );
+
+    await user.click(screen.getByRole("button", { name: /Copy path/i }));
+    expect(writeTextSpy).toHaveBeenCalledWith(
+      "/tmp/foxet/exports/exp_100/output"
+    );
+
+    await user.click(screen.getByRole("button", { name: /Build ZIP/i }));
+    const downloadLink = await screen.findByRole("link", { name: /Download ZIP/i });
+    expect(downloadLink).toHaveAttribute("href", "/api/exports/exp_100/zip");
+  });
+
+  it("stops Export with clear error if auto-saving unsaved edits fails, and supports Cancel", async () => {
+    const timeline = makeTimeline();
+    let exportCalls = 0;
+
+    const runningExport: ExportStatus = {
+      export_id: "exp_200",
+      project_id: "proj_ed_1",
+      project_name: "Editor Demo",
+      status: "running",
+      resolution_preset: "1080p",
+      fps: 30,
+      total_clips: 2,
+      completed_clips: 0,
+      failed_clips: 0,
+      black_filler_count: 0,
+      progress_percent: 10,
+      eta_sec: 5.0,
+      current_scene_id: "scene_001",
+      active_encoder: "libx264",
+      encoder_rankings: ["libx264"],
+      encoder_failures: {},
+      dropped_encoders: [],
+      output_dir: "/tmp/foxet/exports/exp_200/output",
+      artifacts: [],
+      zip_ready: false,
+      zip_path: null,
+      warnings: [],
+      error: null,
+      created_at: "2026-12-15T18:05:00Z",
+      updated_at: "2026-12-15T18:05:00Z",
+      completed_at: null,
+    };
+
+    let shouldFailSave = true;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/api/projects/proj_ed_1/timeline" && init?.method === "PUT") {
+        if (shouldFailSave) {
+          return jsonResponse({ detail: "Validation failed on server" }, 422);
+        }
+        return jsonResponse(JSON.parse(String(init.body)));
+      }
+      if (url === "/api/projects/proj_ed_1/export" && init?.method === "POST") {
+        exportCalls += 1;
+        return jsonResponse({ export: runningExport }, 202);
+      }
+      if (url === "/api/exports/exp_200") {
+        return jsonResponse(runningExport);
+      }
+      if (url === "/api/exports/exp_200/cancel" && init?.method === "POST") {
+        return jsonResponse({ ...runningExport, status: "cancelled" });
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    });
+
+    const user = userEvent.setup();
+    render(
+      <EditorScreen
+        timeline={timeline}
+        onTimelineUpdated={vi.fn()}
+        onNotify={vi.fn()}
+      />
+    );
+
+    // Clear needs_review to create unsaved edit.
+    await user.click(screen.getByRole("button", { name: /Needs review/i }));
+    await user.click(screen.getByRole("button", { name: "Export" }));
+
+    expect(
+      await screen.findByText(/Save failed — fix timeline errors before exporting/i)
+    ).toBeInTheDocument();
+    expect(exportCalls).toBe(0);
+
+    // Fix save and start export, then cancel mid-export.
+    shouldFailSave = false;
+    await user.click(screen.getByRole("button", { name: "Export" }));
+    await waitFor(() => expect(exportCalls).toBe(1));
+
+    await user.click(await screen.findByRole("button", { name: "Cancel" }));
+    expect(await screen.findByText(/cancelled/i)).toBeInTheDocument();
+  });
+});

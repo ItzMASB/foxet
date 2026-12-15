@@ -12,6 +12,14 @@ from app.models.exports import (
     ResolutionPreset,
 )
 from app.models.jobs import JobCreateResponse, JobStatus, JobStepProgress, PipelineStepName
+from app.models.projects import (
+    DiagnosticsExportEntry,
+    DiagnosticsJobEntry,
+    DiagnosticsResponse,
+    DiagnosticsSettingsSummary,
+    ProjectListResponse,
+    ProjectSummary,
+)
 from app.models.settings import (
     ApiKeyStatus,
     SettingsKeysStatus,
@@ -44,6 +52,10 @@ from app.models.timeline import (
 __all__ = [
     "ApiKeyStatus",
     "AudioSource",
+    "DiagnosticsExportEntry",
+    "DiagnosticsJobEntry",
+    "DiagnosticsResponse",
+    "DiagnosticsSettingsSummary",
     "EncoderBenchmarkEntry",
     "EncoderBenchmarkResult",
     "ExportCreateResponse",
@@ -63,6 +75,8 @@ __all__ = [
     "PaceMode",
     "PipelineStepName",
     "ProjectInfo",
+    "ProjectListResponse",
+    "ProjectSummary",
     "ResolutionPreset",
     "Scene",
     "SettingsKeysStatus",

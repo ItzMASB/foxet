@@ -10,8 +10,9 @@ from pathlib import Path
 from typing import Optional
 
 from app.config import AppConfig
-from app.models.exports import ExportStatus
+from app.models.exports import ExportState, ExportStatus
 from app.models.jobs import JobStatus
+from app.models.projects import ProjectSummary
 from app.models.timeline import Timeline
 
 
@@ -139,3 +140,99 @@ class ProjectStore:
                 return None
             raw = json.loads(path.read_text(encoding="utf-8"))
             return ExportStatus.model_validate(raw)
+
+    def list_jobs(self, limit: int = 10) -> list[JobStatus]:
+        """List persisted jobs sorted newest updated_at first."""
+        with self._lock:
+            if not self._config.jobs_dir.exists():
+                return []
+            jobs: list[JobStatus] = []
+            for path in self._config.jobs_dir.glob("*.json"):
+                if not path.is_file():
+                    continue
+                try:
+                    raw = json.loads(path.read_text(encoding="utf-8"))
+                    jobs.append(JobStatus.model_validate(raw))
+                except Exception:
+                    continue
+            jobs.sort(key=lambda j: j.updated_at, reverse=True)
+            return jobs[: max(0, limit)]
+
+    def list_exports(self, limit: int = 20) -> list[ExportStatus]:
+        """List persisted exports sorted newest created_at first."""
+        with self._lock:
+            return self._list_exports_unlocked(limit=limit)
+
+    def _list_exports_unlocked(self, limit: Optional[int] = None) -> list[ExportStatus]:
+        if not self._config.exports_dir.exists():
+            return []
+        exports: list[ExportStatus] = []
+        for entry in self._config.exports_dir.iterdir():
+            if not entry.is_dir():
+                continue
+            status_path = entry / "export_status.json"
+            if not status_path.is_file():
+                continue
+            try:
+                raw = json.loads(status_path.read_text(encoding="utf-8"))
+                exports.append(ExportStatus.model_validate(raw))
+            except Exception:
+                continue
+        exports.sort(key=lambda e: e.created_at, reverse=True)
+        return exports if limit is None else exports[: max(0, limit)]
+
+    def list_projects(self) -> list[ProjectSummary]:
+        """Scan local timelines and export statuses, sorted newest created_at first."""
+        with self._lock:
+            if not self._config.projects_dir.exists():
+                return []
+
+            latest_export_by_project: dict[str, tuple[str, ExportState]] = {}
+            for exp in self._list_exports_unlocked(limit=None):
+                if exp.project_id not in latest_export_by_project:
+                    latest_export_by_project[exp.project_id] = (
+                        exp.export_id,
+                        exp.status,
+                    )
+
+            summaries: list[ProjectSummary] = []
+            for proj_dir in self._config.projects_dir.iterdir():
+                if not proj_dir.is_dir():
+                    continue
+                tl_path = proj_dir / "timeline.json"
+                if not tl_path.is_file():
+                    continue
+                try:
+                    raw = json.loads(tl_path.read_text(encoding="utf-8"))
+                    timeline = Timeline.model_validate(raw)
+                except Exception:
+                    continue
+
+                latest_exp = latest_export_by_project.get(timeline.project.id)
+                real_photo_count = sum(
+                    1
+                    for scene in timeline.scenes
+                    if scene.selected_clip is not None
+                    and scene.selected_clip.media_type == "image"
+                )
+                needs_review_count = sum(
+                    1 for scene in timeline.scenes if scene.needs_review
+                )
+                summaries.append(
+                    ProjectSummary(
+                        id=timeline.project.id,
+                        name=timeline.project.name,
+                        created_at=timeline.project.created_at,
+                        updated_at=timeline.project.updated_at,
+                        duration_sec=timeline.project.audio.duration_sec,
+                        scene_count=len(timeline.scenes),
+                        real_photo_count=real_photo_count,
+                        needs_review_count=needs_review_count,
+                        format=timeline.settings.format,
+                        latest_export_id=latest_exp[0] if latest_exp else None,
+                        latest_export_status=latest_exp[1] if latest_exp else None,
+                    )
+                )
+
+            summaries.sort(key=lambda item: item.created_at, reverse=True)
+            return summaries

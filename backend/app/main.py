@@ -1,15 +1,19 @@
-"""FastAPI application factory and strict 127.0.0.1 server runner."""
+"""FastAPI application factory, single-server SPA hosting, and strict 127.0.0.1 server runner."""
 
 from __future__ import annotations
 
+import os
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any, Optional
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
+from fastapi.responses import FileResponse
 
+from app import __version__ as FOXET_VERSION
 from app.api import (
     exports_router,
     jobs_router,
@@ -41,6 +45,15 @@ LOCAL_CORS_ORIGINS: list[str] = [
 ]
 
 
+def _resolve_frontend_dist(override: Optional[Path]) -> Path:
+    if override is not None:
+        return Path(override).expanduser().resolve()
+    env_dist = os.getenv("FOXET_FRONTEND_DIST", "").strip()
+    if env_dist:
+        return Path(env_dist).expanduser().resolve()
+    return (Path(__file__).resolve().parents[2] / "frontend" / "dist").resolve()
+
+
 def create_app(
     config: Optional[AppConfig] = None,
     *,
@@ -48,6 +61,7 @@ def create_app(
     story_service: Optional[StoryService] = None,
     media_search_service: Optional[MediaSearchService] = None,
     export_manager: Optional[ExportManager] = None,
+    frontend_dist_dir: Optional[Path] = None,
 ) -> FastAPI:
     """Create the Foxet FastAPI app bound to local-only host rules."""
     resolved_config = config or AppConfig()
@@ -83,13 +97,13 @@ def create_app(
         resolved_config.ensure_directories()
         await resolved_export_manager.get_ffmpeg_health(recheck=False)
         yield
-        await export_manager.shutdown() if export_manager else await resolved_export_manager.shutdown()
+        await resolved_export_manager.shutdown()
         await job_manager.shutdown()
 
     app = FastAPI(
         title="Foxet API",
-        version="0.2.0",
-        description="Local-first voiceover-to-B-roll assembly API (Phase 2)",
+        version=FOXET_VERSION,
+        description="Local-first voiceover-to-B-roll assembly API",
         lifespan=lifespan,
     )
 
@@ -115,6 +129,7 @@ def create_app(
     def health() -> dict[str, Any]:
         return {
             "status": "ok",
+            "version": FOXET_VERSION,
             "host": resolved_config.host,
             "schema_version": TIMELINE_SCHEMA_VERSION,
         }
@@ -124,6 +139,21 @@ def create_app(
     app.include_router(projects_router)
     app.include_router(exports_router)
     app.include_router(system_router)
+
+    dist_dir = _resolve_frontend_dist(frontend_dist_dir)
+    index_html = dist_dir / "index.html"
+    if index_html.is_file():
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        def serve_spa(full_path: str) -> FileResponse:
+            clean = full_path.lstrip("/")
+            if clean == "api" or clean.startswith("api/"):
+                raise HTTPException(status_code=404, detail="Not Found")
+            if clean:
+                candidate = (dist_dir / clean).resolve()
+                if candidate.is_relative_to(dist_dir) and candidate.is_file():
+                    return FileResponse(candidate)
+            return FileResponse(index_html)
 
     return app
 

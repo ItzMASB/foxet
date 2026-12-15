@@ -7,6 +7,8 @@ import type {
   GenerationSettings,
   JobCreateResponse,
   JobStatus,
+  ProjectListResponse,
+  ProjectSummary,
   SettingsResponse,
   SettingsUpdateRequest,
   Timeline,
@@ -79,9 +81,36 @@ export async function getJob(jobId: string): Promise<JobStatus> {
   return (await response.json()) as JobStatus;
 }
 
+export async function listProjects(): Promise<ProjectSummary[]> {
+  const response = await fetch("/api/projects");
+  if (!response.ok) {
+    throw new Error(await parseErrorMessage(response));
+  }
+  const data = (await response.json()) as ProjectListResponse;
+  return data.projects;
+}
+
 export async function getTimeline(projectId: string): Promise<Timeline> {
   const response = await fetch(
     `/api/projects/${encodeURIComponent(projectId)}/timeline`
+  );
+  if (!response.ok) {
+    throw new Error(await parseErrorMessage(response));
+  }
+  return (await response.json()) as Timeline;
+}
+
+export async function saveTimeline(
+  projectId: string,
+  timeline: Timeline
+): Promise<Timeline> {
+  const response = await fetch(
+    `/api/projects/${encodeURIComponent(projectId)}/timeline`,
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(timeline),
+    }
   );
   if (!response.ok) {
     throw new Error(await parseErrorMessage(response));
@@ -98,6 +127,14 @@ export async function getFfmpegHealth(
     throw new Error(await parseErrorMessage(response));
   }
   return (await response.json()) as FFmpegHealthReport;
+}
+
+export async function getDiagnosticsText(): Promise<string> {
+  const response = await fetch("/api/system/diagnostics?format=text");
+  if (!response.ok) {
+    throw new Error(await parseErrorMessage(response));
+  }
+  return await response.text();
 }
 
 export async function startExport(
@@ -149,4 +186,8 @@ export async function buildExportZip(
     throw new Error(await parseErrorMessage(response));
   }
   return (await response.json()) as ExportZipResponse;
+}
+
+export function getExportZipDownloadUrl(exportId: string): string {
+  return `/api/exports/${encodeURIComponent(exportId)}/zip`;
 }
