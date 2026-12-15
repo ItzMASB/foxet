@@ -1,0 +1,562 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://foxet.local/schemas/timeline/1.0.0/timeline.schema.json",
+  "title": "FoxetTimeline",
+  "$defs": {
+    "AudioSource": {
+      "additionalProperties": false,
+      "description": "Metadata about the uploaded source voiceover audio.",
+      "properties": {
+        "filename": {
+          "minLength": 1,
+          "title": "Filename",
+          "type": "string"
+        },
+        "path": {
+          "minLength": 1,
+          "title": "Path",
+          "type": "string"
+        },
+        "duration_sec": {
+          "exclusiveMinimum": 0.0,
+          "title": "Duration Sec",
+          "type": "number"
+        },
+        "language": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Language"
+        }
+      },
+      "required": [
+        "filename",
+        "path",
+        "duration_sec"
+      ],
+      "title": "AudioSource",
+      "type": "object"
+    },
+    "GenerationSettings": {
+      "additionalProperties": false,
+      "description": "User-selected pacing and aspect ratio settings.",
+      "properties": {
+        "format": {
+          "default": "16:9",
+          "enum": [
+            "16:9",
+            "9:16",
+            "1:1"
+          ],
+          "title": "Format",
+          "type": "string"
+        },
+        "pace": {
+          "default": "balanced",
+          "enum": [
+            "relaxed",
+            "balanced",
+            "dynamic"
+          ],
+          "title": "Pace",
+          "type": "string"
+        },
+        "hook": {
+          "default": "punchy_30s",
+          "enum": [
+            "punchy_30s",
+            "normal"
+          ],
+          "title": "Hook",
+          "type": "string"
+        }
+      },
+      "title": "GenerationSettings",
+      "type": "object"
+    },
+    "MediaClip": {
+      "additionalProperties": false,
+      "description": "Normalized stock media candidate returned by Pexels or Pixabay.",
+      "properties": {
+        "id": {
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "provider": {
+          "enum": [
+            "pexels",
+            "pixabay"
+          ],
+          "title": "Provider",
+          "type": "string"
+        },
+        "provider_id": {
+          "minLength": 1,
+          "title": "Provider Id",
+          "type": "string"
+        },
+        "media_type": {
+          "default": "video",
+          "enum": [
+            "video",
+            "image"
+          ],
+          "title": "Media Type",
+          "type": "string"
+        },
+        "title": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Title"
+        },
+        "video_url": {
+          "minLength": 1,
+          "title": "Video Url",
+          "type": "string"
+        },
+        "preview_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Preview Url"
+        },
+        "thumbnail_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Thumbnail Url"
+        },
+        "duration_sec": {
+          "exclusiveMinimum": 0.0,
+          "title": "Duration Sec",
+          "type": "number"
+        },
+        "trim_start_sec": {
+          "default": 0.0,
+          "minimum": 0.0,
+          "title": "Trim Start Sec",
+          "type": "number"
+        },
+        "width": {
+          "exclusiveMinimum": 0,
+          "title": "Width",
+          "type": "integer"
+        },
+        "height": {
+          "exclusiveMinimum": 0,
+          "title": "Height",
+          "type": "integer"
+        },
+        "aspect_ratio": {
+          "exclusiveMinimum": 0.0,
+          "title": "Aspect Ratio",
+          "type": "number"
+        },
+        "match_score": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Match Score",
+          "type": "number"
+        },
+        "attribution": {
+          "$ref": "#/$defs/SourceAttribution"
+        }
+      },
+      "required": [
+        "id",
+        "provider",
+        "provider_id",
+        "video_url",
+        "duration_sec",
+        "width",
+        "height",
+        "aspect_ratio",
+        "match_score",
+        "attribution"
+      ],
+      "title": "MediaClip",
+      "type": "object"
+    },
+    "ProjectInfo": {
+      "additionalProperties": false,
+      "description": "Project metadata and full voiceover transcript.",
+      "properties": {
+        "id": {
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "name": {
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "created_at": {
+          "format": "date-time",
+          "title": "Created At",
+          "type": "string"
+        },
+        "updated_at": {
+          "format": "date-time",
+          "title": "Updated At",
+          "type": "string"
+        },
+        "audio": {
+          "$ref": "#/$defs/AudioSource"
+        },
+        "full_transcript": {
+          "title": "Full Transcript",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "created_at",
+        "updated_at",
+        "audio",
+        "full_transcript"
+      ],
+      "title": "ProjectInfo",
+      "type": "object"
+    },
+    "Scene": {
+      "additionalProperties": false,
+      "description": "Contiguous timeline segment with spoken words, visual query, selected clip, and alternates.",
+      "properties": {
+        "id": {
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "index": {
+          "minimum": 0,
+          "title": "Index",
+          "type": "integer"
+        },
+        "start_sec": {
+          "minimum": 0.0,
+          "title": "Start Sec",
+          "type": "number"
+        },
+        "end_sec": {
+          "exclusiveMinimum": 0.0,
+          "title": "End Sec",
+          "type": "number"
+        },
+        "duration_sec": {
+          "exclusiveMinimum": 0.0,
+          "title": "Duration Sec",
+          "type": "number"
+        },
+        "is_hook": {
+          "default": false,
+          "title": "Is Hook",
+          "type": "boolean"
+        },
+        "spoken_line": {
+          "title": "Spoken Line",
+          "type": "string"
+        },
+        "words": {
+          "items": {
+            "$ref": "#/$defs/TimedWord"
+          },
+          "title": "Words",
+          "type": "array"
+        },
+        "visual_query": {
+          "minLength": 1,
+          "title": "Visual Query",
+          "type": "string"
+        },
+        "visual_query_source": {
+          "enum": [
+            "gemini",
+            "fallback"
+          ],
+          "title": "Visual Query Source",
+          "type": "string"
+        },
+        "visual_keywords": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Visual Keywords",
+          "type": "array"
+        },
+        "selected_clip": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MediaClip"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "alternates": {
+          "items": {
+            "$ref": "#/$defs/MediaClip"
+          },
+          "title": "Alternates",
+          "type": "array"
+        },
+        "match_score": {
+          "anyOf": [
+            {
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Match Score"
+        },
+        "source_attribution": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SourceAttribution"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "needs_review": {
+          "default": false,
+          "title": "Needs Review",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "index",
+        "start_sec",
+        "end_sec",
+        "duration_sec",
+        "spoken_line",
+        "visual_query",
+        "visual_query_source"
+      ],
+      "title": "Scene",
+      "type": "object"
+    },
+    "SourceAttribution": {
+      "additionalProperties": false,
+      "description": "Attribution metadata required for stock media sources.",
+      "properties": {
+        "provider": {
+          "enum": [
+            "pexels",
+            "pixabay"
+          ],
+          "title": "Provider",
+          "type": "string"
+        },
+        "creator_name": {
+          "minLength": 1,
+          "title": "Creator Name",
+          "type": "string"
+        },
+        "creator_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Creator Url"
+        },
+        "source_url": {
+          "minLength": 1,
+          "title": "Source Url",
+          "type": "string"
+        },
+        "license": {
+          "minLength": 1,
+          "title": "License",
+          "type": "string"
+        }
+      },
+      "required": [
+        "provider",
+        "creator_name",
+        "source_url",
+        "license"
+      ],
+      "title": "SourceAttribution",
+      "type": "object"
+    },
+    "TimedWord": {
+      "additionalProperties": false,
+      "description": "Single word with Whisper word-level timestamps.",
+      "properties": {
+        "word": {
+          "minLength": 1,
+          "title": "Word",
+          "type": "string"
+        },
+        "start_sec": {
+          "minimum": 0.0,
+          "title": "Start Sec",
+          "type": "number"
+        },
+        "end_sec": {
+          "minimum": 0.0,
+          "title": "End Sec",
+          "type": "number"
+        },
+        "confidence": {
+          "anyOf": [
+            {
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Confidence"
+        }
+      },
+      "required": [
+        "word",
+        "start_sec",
+        "end_sec"
+      ],
+      "title": "TimedWord",
+      "type": "object"
+    },
+    "TimelineMetadata": {
+      "additionalProperties": false,
+      "description": "Execution provenance and non-fatal warnings.",
+      "properties": {
+        "job_id": {
+          "minLength": 1,
+          "title": "Job Id",
+          "type": "string"
+        },
+        "whisper_model": {
+          "minLength": 1,
+          "title": "Whisper Model",
+          "type": "string"
+        },
+        "story_engine": {
+          "enum": [
+            "gemini",
+            "local_fallback"
+          ],
+          "title": "Story Engine",
+          "type": "string"
+        },
+        "gemini_model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Gemini Model"
+        },
+        "providers_queried": {
+          "items": {
+            "enum": [
+              "pexels",
+              "pixabay"
+            ],
+            "type": "string"
+          },
+          "title": "Providers Queried",
+          "type": "array"
+        },
+        "warnings": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Warnings",
+          "type": "array"
+        }
+      },
+      "required": [
+        "job_id",
+        "whisper_model",
+        "story_engine"
+      ],
+      "title": "TimelineMetadata",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Versioned root contract persisted to timeline.json.",
+  "properties": {
+    "schema_version": {
+      "const": "1.0.0",
+      "default": "1.0.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "project": {
+      "$ref": "#/$defs/ProjectInfo"
+    },
+    "settings": {
+      "$ref": "#/$defs/GenerationSettings"
+    },
+    "scenes": {
+      "items": {
+        "$ref": "#/$defs/Scene"
+      },
+      "title": "Scenes",
+      "type": "array"
+    },
+    "metadata": {
+      "$ref": "#/$defs/TimelineMetadata"
+    }
+  },
+  "required": [
+    "project",
+    "settings",
+    "scenes",
+    "metadata"
+  ],
+  "type": "object"
+}

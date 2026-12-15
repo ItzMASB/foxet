@@ -1,0 +1,124 @@
+"""FastAPI application factory and strict 127.0.0.1 server runner."""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from typing import Any, Optional
+
+import uvicorn
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
+
+from app.api import jobs_router, projects_router, settings_router
+from app.config import (
+    ALLOWED_BIND_HOST,
+    ALLOWED_TRUSTED_HOSTS,
+    TIMELINE_SCHEMA_VERSION,
+    AppConfig,
+)
+from app.services.media_search import MediaSearchService
+from app.services.pipeline import JobManager
+from app.services.story import StoryService
+from app.services.transcription import FasterWhisperTranscriber
+from app.storage.project_store import ProjectStore
+from app.storage.settings_store import SettingsStore
+
+LOCAL_CORS_ORIGINS: list[str] = [
+    "http://127.0.0.1:5173",
+    "http://localhost:5173",
+    "http://127.0.0.1:4173",
+    "http://localhost:4173",
+    "http://127.0.0.1:8000",
+    "http://localhost:8000",
+]
+
+
+def create_app(
+    config: Optional[AppConfig] = None,
+    *,
+    transcriber: Optional[FasterWhisperTranscriber] = None,
+    story_service: Optional[StoryService] = None,
+    media_search_service: Optional[MediaSearchService] = None,
+) -> FastAPI:
+    """Create the Foxet FastAPI app bound to local-only host rules."""
+    resolved_config = config or AppConfig()
+    if resolved_config.host != ALLOWED_BIND_HOST:
+        raise ValueError(
+            f"Refusing to configure FastAPI with non-loopback host {resolved_config.host!r}."
+        )
+
+    settings_store = SettingsStore(resolved_config)
+    project_store = ProjectStore(resolved_config)
+
+    resolved_transcriber = transcriber or FasterWhisperTranscriber(resolved_config)
+    resolved_story = story_service or StoryService(resolved_config)
+    resolved_media = media_search_service or MediaSearchService()
+
+    job_manager = JobManager(
+        config=resolved_config,
+        settings_store=settings_store,
+        project_store=project_store,
+        transcriber=resolved_transcriber,
+        story_service=resolved_story,
+        media_search_service=resolved_media,
+    )
+
+    @asynccontextmanager
+    async def lifespan(app_instance: FastAPI):
+        resolved_config.ensure_directories()
+        yield
+        await job_manager.shutdown()
+
+    app = FastAPI(
+        title="Foxet API",
+        version="0.1.0",
+        description="Local-first voiceover-to-B-roll assembly API (Phase 1)",
+        lifespan=lifespan,
+    )
+
+    app.add_middleware(
+        TrustedHostMiddleware,
+        allowed_hosts=list(ALLOWED_TRUSTED_HOSTS),
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=LOCAL_CORS_ORIGINS,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "PUT", "OPTIONS"],
+        allow_headers=["*"],
+    )
+
+    app.state.config = resolved_config
+    app.state.settings_store = settings_store
+    app.state.project_store = project_store
+    app.state.job_manager = job_manager
+
+    @app.get("/api/health")
+    def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "host": resolved_config.host,
+            "schema_version": TIMELINE_SCHEMA_VERSION,
+        }
+
+    app.include_router(settings_router)
+    app.include_router(jobs_router)
+    app.include_router(projects_router)
+
+    return app
+
+
+def run_server(config: Optional[AppConfig] = None) -> None:
+    """Start uvicorn bound strictly to 127.0.0.1."""
+    resolved_config = config or AppConfig()
+    if resolved_config.host != ALLOWED_BIND_HOST:
+        raise ValueError(
+            f"Foxet must bind strictly to {ALLOWED_BIND_HOST!r}, got {resolved_config.host!r}."
+        )
+    app = create_app(resolved_config)
+    uvicorn.run(app, host=ALLOWED_BIND_HOST, port=resolved_config.port)
+
+
+if __name__ == "__main__":
+    run_server()

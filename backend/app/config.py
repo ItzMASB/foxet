@@ -1,0 +1,172 @@
+"""Runtime configuration and hardware-aware settings for Foxet."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Optional
+
+from platformdirs import user_data_dir
+
+TIMELINE_SCHEMA_VERSION = "1.0.0"
+ALLOWED_BIND_HOST = "127.0.0.1"
+ALLOWED_TRUSTED_HOSTS: tuple[str, ...] = ("127.0.0.1", "localhost")
+DEFAULT_PORT = 8000
+
+DEFAULT_WHISPER_MODEL = "base"
+DEFAULT_WHISPER_DEVICE = "auto"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+AVAILABLE_GEMINI_MODELS: tuple[str, ...] = (
+    "gemini-3.5-flash-lite",
+    "gemini-4-hydrogen",
+)
+
+LOW_MATCH_SCORE_THRESHOLD = 0.45
+MIN_ALTERNATES_PER_SCENE = 3
+ALLOWED_AUDIO_EXTENSIONS: frozenset[str] = frozenset({".mp3", ".wav"})
+
+
+def detect_available_cpu_threads() -> int:
+    """Return the number of CPU cores/threads available to this process."""
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            affinity = os.sched_getaffinity(0)
+            if affinity:
+                return max(1, len(affinity))
+        except OSError:
+            pass
+    count = os.cpu_count() or 1
+    return max(1, int(count))
+
+
+def is_cuda_available() -> bool:
+    """Check whether CTranslate2 detects at least one CUDA device."""
+    try:
+        import ctranslate2
+
+        return int(ctranslate2.get_cuda_device_count()) > 0
+    except Exception:
+        return False
+
+
+@dataclass(frozen=True)
+class WhisperRuntimeConfig:
+    """Resolved hardware-aware runtime parameters for faster-whisper."""
+
+    device: str
+    compute_type: str
+    cpu_threads: int
+
+
+def resolve_whisper_runtime(
+    device: Optional[str] = None,
+    compute_type: Optional[str] = None,
+    cpu_threads: Optional[int] = None,
+) -> WhisperRuntimeConfig:
+    """Resolve Whisper device, compute type, and explicit CPU thread count.
+
+    When device == "auto", selects CUDA (float16) if available, otherwise CPU (int8).
+    Always returns a positive explicit cpu_threads count based on available cores.
+    """
+    raw_device = (device or os.getenv("FOXET_WHISPER_DEVICE") or DEFAULT_WHISPER_DEVICE).strip().lower()
+    if raw_device == "auto":
+        resolved_device = "cuda" if is_cuda_available() else "cpu"
+    elif raw_device in {"cpu", "cuda"}:
+        resolved_device = raw_device
+    else:
+        raise ValueError(f"Unsupported Whisper device '{raw_device}'. Expected 'auto', 'cpu', or 'cuda'.")
+
+    raw_compute = compute_type or os.getenv("FOXET_WHISPER_COMPUTE_TYPE")
+    if raw_compute is None or raw_compute.strip().lower() in {"", "auto", "default"}:
+        resolved_compute = "float16" if resolved_device == "cuda" else "int8"
+    else:
+        resolved_compute = raw_compute.strip()
+
+    if cpu_threads is not None:
+        resolved_threads = int(cpu_threads)
+    else:
+        env_threads = os.getenv("FOXET_WHISPER_CPU_THREADS")
+        if env_threads is not None and env_threads.strip():
+            resolved_threads = int(env_threads.strip())
+        else:
+            resolved_threads = detect_available_cpu_threads()
+
+    if resolved_threads < 1:
+        raise ValueError(f"Whisper cpu_threads must be >= 1, got {resolved_threads}.")
+
+    return WhisperRuntimeConfig(
+        device=resolved_device,
+        compute_type=resolved_compute,
+        cpu_threads=resolved_threads,
+    )
+
+
+def default_data_dir() -> Path:
+    """Resolve the local app data directory, respecting FOXET_DATA_DIR."""
+    override = os.getenv("FOXET_DATA_DIR")
+    if override and override.strip():
+        return Path(override.strip()).expanduser().resolve()
+    return Path(user_data_dir("foxet", appauthor=False)).resolve()
+
+
+@dataclass
+class AppConfig:
+    """Application runtime configuration with strict loopback binding."""
+
+    data_dir: Path = field(default_factory=default_data_dir)
+    host: str = ALLOWED_BIND_HOST
+    port: int = field(default_factory=lambda: int(os.getenv("FOXET_PORT", str(DEFAULT_PORT))))
+    whisper_model: str = field(
+        default_factory=lambda: os.getenv("FOXET_WHISPER_MODEL", DEFAULT_WHISPER_MODEL).strip() or DEFAULT_WHISPER_MODEL
+    )
+    whisper_device: str = field(
+        default_factory=lambda: os.getenv("FOXET_WHISPER_DEVICE", DEFAULT_WHISPER_DEVICE).strip() or DEFAULT_WHISPER_DEVICE
+    )
+    whisper_compute_type: Optional[str] = field(
+        default_factory=lambda: os.getenv("FOXET_WHISPER_COMPUTE_TYPE")
+    )
+    whisper_cpu_threads: Optional[int] = field(
+        default_factory=lambda: (
+            int(os.environ["FOXET_WHISPER_CPU_THREADS"])
+            if os.getenv("FOXET_WHISPER_CPU_THREADS", "").strip()
+            else None
+        )
+    )
+    gemini_model: str = field(
+        default_factory=lambda: os.getenv("FOXET_GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+    )
+
+    def __post_init__(self) -> None:
+        self.data_dir = Path(self.data_dir).expanduser().resolve()
+        if self.host != ALLOWED_BIND_HOST:
+            raise ValueError(
+                f"Foxet backend must bind strictly to {ALLOWED_BIND_HOST!r}; got {self.host!r}."
+            )
+        if not (1 <= int(self.port) <= 65535):
+            raise ValueError(f"Port must be between 1 and 65535, got {self.port}.")
+        self.port = int(self.port)
+
+    @property
+    def config_file(self) -> Path:
+        return self.data_dir / "config.json"
+
+    @property
+    def jobs_dir(self) -> Path:
+        return self.data_dir / "jobs"
+
+    @property
+    def projects_dir(self) -> Path:
+        return self.data_dir / "projects"
+
+    def ensure_directories(self) -> None:
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.jobs_dir.mkdir(parents=True, exist_ok=True)
+        self.projects_dir.mkdir(parents=True, exist_ok=True)
+
+    def resolve_whisper_runtime(self) -> WhisperRuntimeConfig:
+        return resolve_whisper_runtime(
+            device=self.whisper_device,
+            compute_type=self.whisper_compute_type,
+            cpu_threads=self.whisper_cpu_threads,
+        )

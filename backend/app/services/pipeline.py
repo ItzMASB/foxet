@@ -1,0 +1,339 @@
+"""Asynchronous background job orchestration for voiceover-to-B-roll generation."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+from uuid import uuid4
+
+from app.config import TIMELINE_SCHEMA_VERSION, AppConfig
+from app.models.jobs import (
+    PIPELINE_STEPS_ORDER,
+    JobStatus,
+    JobStepProgress,
+    PipelineStepName,
+)
+from app.models.timeline import (
+    AudioSource,
+    GenerationSettings,
+    ProjectInfo,
+    Scene,
+    Timeline,
+    TimelineMetadata,
+)
+from app.services.media_search import MediaSearchService
+from app.services.pacing import pace_words_into_scenes
+from app.services.story import StoryService
+from app.services.transcription import FasterWhisperTranscriber
+from app.storage.project_store import ProjectStore
+from app.storage.settings_store import SettingsStore
+
+STEP_LABELS: dict[PipelineStepName, str] = {
+    "transcribing": "Transcribe Voiceover (Word-Level)",
+    "pacing": "Group Words into Contiguous Scenes",
+    "understanding": "Generate Visual Search Queries",
+    "searching": "Search Pexels & Pixabay Stock Clips",
+    "assembling": "Assemble & Validate timeline.json",
+}
+
+STEP_PROGRESS_PCT: dict[PipelineStepName, int] = {
+    "transcribing": 15,
+    "pacing": 35,
+    "understanding": 55,
+    "searching": 80,
+    "assembling": 95,
+}
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _initial_steps() -> list[JobStepProgress]:
+    return [
+        JobStepProgress(name=name, label=STEP_LABELS[name], status="pending")
+        for name in PIPELINE_STEPS_ORDER
+    ]
+
+
+class JobManager:
+    """Coordinates async background generation jobs and persists real-time step progress."""
+
+    def __init__(
+        self,
+        *,
+        config: AppConfig,
+        settings_store: SettingsStore,
+        project_store: ProjectStore,
+        transcriber: FasterWhisperTranscriber,
+        story_service: StoryService,
+        media_search_service: MediaSearchService,
+    ) -> None:
+        self._config = config
+        self._settings_store = settings_store
+        self._project_store = project_store
+        self._transcriber = transcriber
+        self._story_service = story_service
+        self._media_search_service = media_search_service
+        self._tasks: dict[str, asyncio.Task[None]] = {}
+
+    def submit_job(
+        self,
+        *,
+        audio_filename: str,
+        audio_ext: str,
+        audio_bytes: bytes,
+        settings: GenerationSettings,
+        project_name: Optional[str] = None,
+    ) -> JobStatus:
+        """Persist uploaded audio, initialize job status, and schedule async execution."""
+        self._config.ensure_directories()
+
+        job_id = f"job_{uuid4().hex[:12]}"
+        project_id = f"proj_{uuid4().hex[:12]}"
+        clean_name = (project_name or "").strip() or Path(audio_filename).stem or project_id
+
+        audio_path = self._project_store.save_audio(project_id, audio_ext, audio_bytes)
+        now = _utcnow()
+
+        job = JobStatus(
+            job_id=job_id,
+            project_id=project_id,
+            project_name=clean_name,
+            status="queued",
+            current_step=None,
+            progress_percent=0,
+            message="Job queued",
+            steps=_initial_steps(),
+            settings=settings,
+            audio_filename=audio_filename,
+            created_at=now,
+            updated_at=now,
+        )
+        self._project_store.save_job(job)
+
+        task = asyncio.create_task(
+            self._run_job(job_id=job_id, audio_path=audio_path, audio_ext=audio_ext),
+            name=f"foxet-{job_id}",
+        )
+        self._tasks[job_id] = task
+        task.add_done_callback(lambda _: self._tasks.pop(job_id, None))
+        return job
+
+    def get_job(self, job_id: str) -> Optional[JobStatus]:
+        return self._project_store.load_job(job_id)
+
+    def get_timeline(self, project_id: str) -> Optional[Timeline]:
+        return self._project_store.load_timeline(project_id)
+
+    async def shutdown(self) -> None:
+        """Cancel and await active background tasks on FastAPI shutdown."""
+        pending = list(self._tasks.values())
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    def _start_step(self, job: JobStatus, step_name: PipelineStepName, message: str) -> None:
+        now = _utcnow()
+        job.status = "running"
+        job.current_step = step_name
+        job.progress_percent = STEP_PROGRESS_PCT[step_name]
+        job.message = message
+        job.updated_at = now
+        for step in job.steps:
+            if step.name == step_name:
+                step.status = "in_progress"
+                step.message = message
+                step.started_at = now
+                break
+        self._project_store.save_job(job)
+
+    def _complete_step(self, job: JobStatus, step_name: PipelineStepName, message: str) -> None:
+        now = _utcnow()
+        job.updated_at = now
+        for step in job.steps:
+            if step.name == step_name:
+                step.status = "completed"
+                step.message = message
+                step.completed_at = now
+                break
+        self._project_store.save_job(job)
+
+    def _fail_job(self, job: JobStatus, error_message: str) -> None:
+        now = _utcnow()
+        job.status = "failed"
+        job.error = error_message
+        job.message = f"Failed: {error_message}"
+        job.updated_at = now
+        job.completed_at = now
+        for step in job.steps:
+            if step.name == job.current_step and step.status == "in_progress":
+                step.status = "failed"
+                step.message = error_message
+                step.completed_at = now
+                break
+        self._project_store.save_job(job)
+
+    async def _run_job(self, *, job_id: str, audio_path: Path, audio_ext: str) -> None:
+        job = self._project_store.load_job(job_id)
+        if job is None:
+            return
+
+        warnings: list[str] = []
+        try:
+            stored_settings = self._settings_store.load()
+
+            # 1. Transcription
+            self._start_step(
+                job,
+                "transcribing",
+                "Transcribing voiceover locally with faster-whisper...",
+            )
+            transcript = await asyncio.to_thread(self._transcriber.transcribe, audio_path)
+            self._project_store.save_transcript(
+                job.project_id,
+                transcript.model_dump(mode="json"),
+            )
+            self._complete_step(
+                job,
+                "transcribing",
+                f"Transcribed {len(transcript.words)} words ({transcript.duration_sec:.2f}s).",
+            )
+
+            # 2. Scene Pacing
+            self._start_step(
+                job,
+                "pacing",
+                f"Grouping words into scenes ({job.settings.pace}, {job.settings.hook})...",
+            )
+            paced_scenes = pace_words_into_scenes(
+                transcript.words,
+                transcript.duration_sec,
+                job.settings,
+            )
+            self._complete_step(
+                job,
+                "pacing",
+                f"Created {len(paced_scenes)} contiguous scenes.",
+            )
+
+            # 3. Story Understanding
+            self._start_step(
+                job,
+                "understanding",
+                "Generating cohesive visual queries...",
+            )
+            story_result = await self._story_service.generate_visual_queries(
+                transcript.text,
+                paced_scenes,
+                job.settings,
+                stored_settings,
+            )
+            warnings.extend(story_result.warnings)
+            job.warnings = list(dict.fromkeys(warnings))
+            self._complete_step(
+                job,
+                "understanding",
+                f"Generated visual queries via {story_result.story_engine}.",
+            )
+
+            # 4. Media Search
+            self._start_step(
+                job,
+                "searching",
+                "Searching Pexels and Pixabay in parallel...",
+            )
+            media_result = await self._media_search_service.search_scenes(
+                paced_scenes,
+                story_result.plans_by_scene_id,
+                job.settings,
+                stored_settings,
+            )
+            warnings.extend(media_result.warnings)
+            job.warnings = list(dict.fromkeys(warnings))
+            self._complete_step(
+                job,
+                "searching",
+                f"Matched B-roll across {len(paced_scenes)} scenes.",
+            )
+
+            # 5. Assemble & Validate Timeline
+            self._start_step(
+                job,
+                "assembling",
+                "Assembling and validating timeline.json...",
+            )
+            assembled_scenes: list[Scene] = []
+            for paced in paced_scenes:
+                plan = story_result.plans_by_scene_id[paced.id]
+                match = media_result.matches_by_scene_id[paced.id]
+                selected = match.selected_clip
+                assembled_scenes.append(
+                    Scene(
+                        id=paced.id,
+                        index=paced.index,
+                        start_sec=paced.start_sec,
+                        end_sec=paced.end_sec,
+                        duration_sec=paced.duration_sec,
+                        is_hook=paced.is_hook,
+                        spoken_line=paced.spoken_line,
+                        words=paced.words,
+                        visual_query=plan.visual_query,
+                        visual_query_source=plan.source,
+                        visual_keywords=plan.visual_keywords,
+                        selected_clip=selected,
+                        alternates=match.alternates,
+                        match_score=selected.match_score if selected else None,
+                        source_attribution=selected.attribution if selected else None,
+                        needs_review=match.needs_review,
+                    )
+                )
+
+            now = _utcnow()
+            timeline = Timeline(
+                schema_version=TIMELINE_SCHEMA_VERSION,
+                project=ProjectInfo(
+                    id=job.project_id,
+                    name=job.project_name,
+                    created_at=job.created_at,
+                    updated_at=now,
+                    audio=AudioSource(
+                        filename=job.audio_filename,
+                        path=f"source{audio_ext}",
+                        duration_sec=transcript.duration_sec,
+                        language=transcript.language,
+                    ),
+                    full_transcript=transcript.text,
+                ),
+                settings=job.settings,
+                scenes=assembled_scenes,
+                metadata=TimelineMetadata(
+                    job_id=job.job_id,
+                    whisper_model=transcript.whisper_model,
+                    story_engine=story_result.story_engine,
+                    gemini_model=story_result.gemini_model,
+                    providers_queried=media_result.providers_queried,
+                    warnings=list(dict.fromkeys(warnings)),
+                ),
+            )
+            self._project_store.save_timeline(job.project_id, timeline)
+            self._complete_step(job, "assembling", "timeline.json validated and saved.")
+
+            job.status = "completed"
+            job.current_step = None
+            job.progress_percent = 100
+            job.message = "Timeline ready"
+            job.warnings = list(dict.fromkeys(warnings))
+            job.timeline_ready = True
+            job.timeline_url = f"/api/projects/{job.project_id}/timeline"
+            job.updated_at = now
+            job.completed_at = now
+            self._project_store.save_job(job)
+        except asyncio.CancelledError:
+            self._fail_job(job, "Job cancelled during shutdown.")
+            raise
+        except Exception as exc:
+            self._fail_job(job, str(exc))
