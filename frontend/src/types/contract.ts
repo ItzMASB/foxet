@@ -1,10 +1,19 @@
 export type VideoFormat = "16:9" | "9:16" | "1:1";
 export type PaceMode = "relaxed" | "balanced" | "dynamic";
 export type HookMode = "punchy_30s" | "normal";
-export type MediaProvider = "pexels" | "pixabay";
+export type MediaProvider =
+  | "pexels"
+  | "pixabay"
+  | "openverse"
+  | "wikimedia"
+  | "wikipedia"
+  | "nasa";
 export type MediaType = "video" | "image";
 export type VisualQuerySource = "gemini" | "fallback";
 export type StoryEngine = "gemini" | "local_fallback";
+export type VisualScoringMode = "full" | "lite";
+export type ResolutionPreset = "1080p" | "720p" | "360p";
+export type ExportState = "queued" | "running" | "completed" | "failed" | "cancelled";
 
 export type PipelineStepName =
   | "transcribing"
@@ -43,15 +52,17 @@ export interface MediaClip {
   provider_id: string;
   media_type: MediaType;
   title: string | null;
-  video_url: string;
+  video_url: string | null;
+  image_url: string | null;
   preview_url: string | null;
   thumbnail_url: string | null;
-  duration_sec: number;
+  duration_sec: number | null;
   trim_start_sec: number;
   width: number;
   height: number;
   aspect_ratio: number;
   match_score: number;
+  visual_score: number | null;
   attribution: SourceAttribution;
 }
 
@@ -67,6 +78,8 @@ export interface Scene {
   visual_query: string;
   visual_query_source: VisualQuerySource;
   visual_keywords: string[];
+  prefers_real_photo: boolean;
+  entity_focus: string | null;
   selected_clip: MediaClip | null;
   alternates: MediaClip[];
   match_score: number | null;
@@ -95,12 +108,13 @@ export interface TimelineMetadata {
   whisper_model: string;
   story_engine: StoryEngine;
   gemini_model: string | null;
+  visual_scoring_mode: VisualScoringMode;
   providers_queried: MediaProvider[];
   warnings: string[];
 }
 
 export interface Timeline {
-  schema_version: "1.0.0";
+  schema_version: "1.1.0";
   project: ProjectInfo;
   settings: GenerationSettings;
   scenes: Scene[];
@@ -122,6 +136,9 @@ export interface SettingsResponse {
   gemini_model_override: string | null;
   default_gemini_model: string;
   available_gemini_models: string[];
+  visual_scoring_mode: VisualScoringMode;
+  visual_scoring_mode_override: VisualScoringMode | null;
+  default_visual_scoring_mode: VisualScoringMode;
 }
 
 export interface SettingsUpdateRequest {
@@ -129,6 +146,7 @@ export interface SettingsUpdateRequest {
   pixabay_api_key?: string | null;
   gemini_api_key?: string | null;
   gemini_model?: string | null;
+  visual_scoring_mode?: VisualScoringMode | null;
 }
 
 export interface JobStepProgress {
@@ -162,4 +180,60 @@ export interface JobStatus {
 
 export interface JobCreateResponse {
   job: JobStatus;
+}
+
+export interface FFmpegHealthReport {
+  available: boolean;
+  ffmpeg_path: string | null;
+  ffprobe_path: string | null;
+  version: string | null;
+  safe_single_thread: boolean;
+  available_h264_encoders: string[];
+  diagnostics: string;
+  checked_at: string;
+}
+
+export interface ExportRequest {
+  resolution_preset: ResolutionPreset;
+  fps: number;
+}
+
+export interface ExportStatus {
+  export_id: string;
+  project_id: string;
+  project_name: string;
+  status: ExportState;
+  resolution_preset: ResolutionPreset;
+  fps: number;
+  total_clips: number;
+  completed_clips: number;
+  failed_clips: number;
+  black_filler_count: number;
+  progress_percent: number;
+  eta_sec: number | null;
+  current_scene_id: string | null;
+  active_encoder: string | null;
+  encoder_rankings: string[];
+  encoder_failures: Record<string, number>;
+  dropped_encoders: string[];
+  output_dir: string;
+  artifacts: string[];
+  zip_ready: boolean;
+  zip_path: string | null;
+  warnings: string[];
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+  completed_at: string | null;
+}
+
+export interface ExportCreateResponse {
+  export: ExportStatus;
+}
+
+export interface ExportZipResponse {
+  export_id: string;
+  zip_ready: boolean;
+  zip_path: string;
+  size_bytes: number;
 }

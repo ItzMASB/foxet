@@ -1,5 +1,16 @@
 """Pydantic contract models for Foxet."""
 
+from app.models.exports import (
+    EncoderBenchmarkEntry,
+    EncoderBenchmarkResult,
+    ExportCreateResponse,
+    ExportRequest,
+    ExportState,
+    ExportStatus,
+    ExportZipResponse,
+    FFmpegHealthReport,
+    ResolutionPreset,
+)
 from app.models.jobs import JobCreateResponse, JobStatus, JobStepProgress, PipelineStepName
 from app.models.settings import (
     ApiKeyStatus,
@@ -26,12 +37,21 @@ from app.models.timeline import (
     TimelineMetadata,
     VideoFormat,
     VisualQuerySource,
+    VisualScoringMode,
     export_timeline_json_schema,
 )
 
 __all__ = [
     "ApiKeyStatus",
     "AudioSource",
+    "EncoderBenchmarkEntry",
+    "EncoderBenchmarkResult",
+    "ExportCreateResponse",
+    "ExportRequest",
+    "ExportState",
+    "ExportStatus",
+    "ExportZipResponse",
+    "FFmpegHealthReport",
     "GenerationSettings",
     "HookMode",
     "JobCreateResponse",
@@ -43,6 +63,7 @@ __all__ = [
     "PaceMode",
     "PipelineStepName",
     "ProjectInfo",
+    "ResolutionPreset",
     "Scene",
     "SettingsKeysStatus",
     "SettingsResponse",
@@ -55,6 +76,7 @@ __all__ = [
     "TimelineMetadata",
     "VideoFormat",
     "VisualQuerySource",
+    "VisualScoringMode",
     "export_timeline_json_schema",
     "mask_api_key",
 ]

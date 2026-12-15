@@ -12,10 +12,18 @@ from app.config import TIMELINE_SCHEMA_VERSION
 VideoFormat = Literal["16:9", "9:16", "1:1"]
 PaceMode = Literal["relaxed", "balanced", "dynamic"]
 HookMode = Literal["punchy_30s", "normal"]
-MediaProvider = Literal["pexels", "pixabay"]
+MediaProvider = Literal[
+    "pexels",
+    "pixabay",
+    "openverse",
+    "wikimedia",
+    "wikipedia",
+    "nasa",
+]
 MediaType = Literal["video", "image"]
 VisualQuerySource = Literal["gemini", "fallback"]
 StoryEngine = Literal["gemini", "local_fallback"]
+VisualScoringMode = Literal["full", "lite"]
 
 
 class TimedWord(BaseModel):
@@ -38,7 +46,7 @@ class TimedWord(BaseModel):
 
 
 class SourceAttribution(BaseModel):
-    """Attribution metadata required for stock media sources."""
+    """Attribution metadata required for stock and public-domain media sources."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -50,7 +58,7 @@ class SourceAttribution(BaseModel):
 
 
 class MediaClip(BaseModel):
-    """Normalized stock media candidate returned by Pexels or Pixabay."""
+    """Normalized commercial-safe stock video or real-photo candidate."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -59,16 +67,24 @@ class MediaClip(BaseModel):
     provider_id: str = Field(..., min_length=1)
     media_type: MediaType = "video"
     title: Optional[str] = None
-    video_url: str = Field(..., min_length=1)
+    video_url: Optional[str] = None
+    image_url: Optional[str] = None
     preview_url: Optional[str] = None
     thumbnail_url: Optional[str] = None
-    duration_sec: float = Field(..., gt=0.0)
+    duration_sec: Optional[float] = Field(default=None, gt=0.0)
     trim_start_sec: float = Field(default=0.0, ge=0.0)
     width: int = Field(..., gt=0)
     height: int = Field(..., gt=0)
     aspect_ratio: float = Field(..., gt=0.0)
     match_score: float = Field(..., ge=0.0, le=1.0)
+    visual_score: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     attribution: SourceAttribution
+
+    def primary_asset_url(self) -> str:
+        """Return the primary downloadable media URL for this candidate."""
+        if self.media_type == "image":
+            return (self.image_url or self.video_url or "").strip()
+        return (self.video_url or "").strip()
 
     @model_validator(mode="after")
     def validate_clip_invariants(self) -> MediaClip:
@@ -79,10 +95,22 @@ class MediaClip(BaseModel):
             raise ValueError(
                 f"MediaClip.attribution.provider ('{self.attribution.provider}') must match provider ('{self.provider}')."
             )
-        if self.media_type == "video" and self.trim_start_sec >= self.duration_sec:
-            raise ValueError(
-                f"MediaClip.trim_start_sec ({self.trim_start_sec}) must be < duration_sec ({self.duration_sec}) for video clips."
-            )
+        if self.media_type == "video":
+            if not self.video_url or not self.video_url.strip():
+                raise ValueError(f"MediaClip {self.id}: video_url is required for video clips.")
+            if self.duration_sec is None:
+                raise ValueError(f"MediaClip {self.id}: duration_sec is required for video clips.")
+            if self.trim_start_sec >= self.duration_sec:
+                raise ValueError(
+                    f"MediaClip.trim_start_sec ({self.trim_start_sec}) must be < duration_sec ({self.duration_sec}) for video clips."
+                )
+        else:
+            if not (self.image_url and self.image_url.strip()) and not (
+                self.video_url and self.video_url.strip()
+            ):
+                raise ValueError(
+                    f"MediaClip {self.id}: image_url (or fallback video_url) is required for image clips."
+                )
         return self
 
 
@@ -102,6 +130,8 @@ class Scene(BaseModel):
     visual_query: str = Field(..., min_length=1)
     visual_query_source: VisualQuerySource
     visual_keywords: list[str] = Field(default_factory=list)
+    prefers_real_photo: bool = False
+    entity_focus: Optional[str] = None
     selected_clip: Optional[MediaClip] = None
     alternates: list[MediaClip] = Field(default_factory=list)
     match_score: Optional[float] = Field(default=None, ge=0.0, le=1.0)
@@ -201,6 +231,7 @@ class TimelineMetadata(BaseModel):
     whisper_model: str = Field(..., min_length=1)
     story_engine: StoryEngine
     gemini_model: Optional[str] = None
+    visual_scoring_mode: VisualScoringMode = "lite"
     providers_queried: list[MediaProvider] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
 
@@ -210,7 +241,7 @@ class Timeline(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    schema_version: Literal["1.0.0"] = TIMELINE_SCHEMA_VERSION
+    schema_version: Literal["1.1.0"] = TIMELINE_SCHEMA_VERSION
     project: ProjectInfo
     settings: GenerationSettings
     scenes: list[Scene]

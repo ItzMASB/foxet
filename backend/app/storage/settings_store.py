@@ -96,6 +96,7 @@ class SettingsStore:
                 "pixabay_api_key",
                 "gemini_api_key",
                 "gemini_model",
+                "visual_scoring_mode",
             ):
                 if field_name in patch.model_fields_set:
                     updated_data[field_name] = _normalize_optional_value(
@@ -120,6 +121,9 @@ class SettingsStore:
         if effective_gemini_model not in available_models:
             available_models.append(effective_gemini_model)
 
+        default_visual_mode = self._config.visual_scoring_mode
+        effective_visual_mode = stored.visual_scoring_mode or default_visual_mode
+
         return SettingsResponse(
             keys=SettingsKeysStatus(
                 pexels=ApiKeyStatus(configured=pexels_masked is not None, masked=pexels_masked),
@@ -130,4 +134,7 @@ class SettingsStore:
             gemini_model_override=stored.gemini_model,
             default_gemini_model=self._config.gemini_model,
             available_gemini_models=available_models,
+            visual_scoring_mode=effective_visual_mode,  # type: ignore[arg-type]
+            visual_scoring_mode_override=stored.visual_scoring_mode,
+            default_visual_scoring_mode=default_visual_mode,  # type: ignore[arg-type]
         )

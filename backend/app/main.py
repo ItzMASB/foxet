@@ -10,13 +10,20 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 
-from app.api import jobs_router, projects_router, settings_router
+from app.api import (
+    exports_router,
+    jobs_router,
+    projects_router,
+    settings_router,
+    system_router,
+)
 from app.config import (
     ALLOWED_BIND_HOST,
     ALLOWED_TRUSTED_HOSTS,
     TIMELINE_SCHEMA_VERSION,
     AppConfig,
 )
+from app.services.export_engine import ExportManager
 from app.services.media_search import MediaSearchService
 from app.services.pipeline import JobManager
 from app.services.story import StoryService
@@ -40,6 +47,7 @@ def create_app(
     transcriber: Optional[FasterWhisperTranscriber] = None,
     story_service: Optional[StoryService] = None,
     media_search_service: Optional[MediaSearchService] = None,
+    export_manager: Optional[ExportManager] = None,
 ) -> FastAPI:
     """Create the Foxet FastAPI app bound to local-only host rules."""
     resolved_config = config or AppConfig()
@@ -53,7 +61,13 @@ def create_app(
 
     resolved_transcriber = transcriber or FasterWhisperTranscriber(resolved_config)
     resolved_story = story_service or StoryService(resolved_config)
-    resolved_media = media_search_service or MediaSearchService()
+    resolved_media = media_search_service or MediaSearchService(
+        default_visual_scoring_mode=resolved_config.visual_scoring_mode,  # type: ignore[arg-type]
+    )
+    resolved_export_manager = export_manager or ExportManager(
+        config=resolved_config,
+        project_store=project_store,
+    )
 
     job_manager = JobManager(
         config=resolved_config,
@@ -65,15 +79,17 @@ def create_app(
     )
 
     @asynccontextmanager
-    async def lifespan(app_instance: FastAPI):
+    async def lifespan(_app_instance: FastAPI):
         resolved_config.ensure_directories()
+        await resolved_export_manager.get_ffmpeg_health(recheck=False)
         yield
+        await export_manager.shutdown() if export_manager else await resolved_export_manager.shutdown()
         await job_manager.shutdown()
 
     app = FastAPI(
         title="Foxet API",
-        version="0.1.0",
-        description="Local-first voiceover-to-B-roll assembly API (Phase 1)",
+        version="0.2.0",
+        description="Local-first voiceover-to-B-roll assembly API (Phase 2)",
         lifespan=lifespan,
     )
 
@@ -93,6 +109,7 @@ def create_app(
     app.state.settings_store = settings_store
     app.state.project_store = project_store
     app.state.job_manager = job_manager
+    app.state.export_manager = resolved_export_manager
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
@@ -105,6 +122,8 @@ def create_app(
     app.include_router(settings_router)
     app.include_router(jobs_router)
     app.include_router(projects_router)
+    app.include_router(exports_router)
+    app.include_router(system_router)
 
     return app
 

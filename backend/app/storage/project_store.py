@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Optional
 
 from app.config import AppConfig
+from app.models.exports import ExportStatus
 from app.models.jobs import JobStatus
 from app.models.timeline import Timeline
 
@@ -34,7 +35,7 @@ def _atomic_write_text(target: Path, content: str) -> None:
 
 
 class ProjectStore:
-    """Thread-safe local filesystem store for jobs and projects."""
+    """Thread-safe local filesystem store for jobs, projects, and exports."""
 
     def __init__(self, config: AppConfig) -> None:
         self._config = config
@@ -51,6 +52,15 @@ class ProjectStore:
 
     def transcript_path(self, project_id: str) -> Path:
         return self.project_dir(project_id) / "transcript.json"
+
+    def export_dir(self, export_id: str) -> Path:
+        return self._config.exports_dir / export_id
+
+    def export_output_dir(self, export_id: str) -> Path:
+        return self.export_dir(export_id) / "output"
+
+    def export_status_path(self, export_id: str) -> Path:
+        return self.export_dir(export_id) / "export_status.json"
 
     def save_audio(self, project_id: str, extension: str, data: bytes) -> Path:
         """Persist uploaded voiceover audio into projects/<project_id>/source.<ext>."""
@@ -112,3 +122,20 @@ class ProjectStore:
                 return None
             raw = json.loads(path.read_text(encoding="utf-8"))
             return Timeline.model_validate(raw)
+
+    def save_export_status(self, export_status: ExportStatus) -> ExportStatus:
+        path = self.export_status_path(export_status.export_id)
+        with self._lock:
+            _atomic_write_text(
+                path,
+                json.dumps(export_status.model_dump(mode="json"), indent=2) + "\n",
+            )
+            return export_status
+
+    def load_export_status(self, export_id: str) -> Optional[ExportStatus]:
+        path = self.export_status_path(export_id)
+        with self._lock:
+            if not path.exists():
+                return None
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            return ExportStatus.model_validate(raw)

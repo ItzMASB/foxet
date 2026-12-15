@@ -45,6 +45,71 @@ STOPWORDS: frozenset[str] = frozenset(
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9]+(?:'[a-zA-Z0-9]+)?")
 
 
+_KNOWN_REAL_PHOTO_ENTITIES: tuple[str, ...] = (
+    "apollo 11",
+    "apollo",
+    "berlin wall",
+    "big ben",
+    "colosseum",
+    "eiffel tower",
+    "gettysburg",
+    "golden gate",
+    "great wall",
+    "hubble",
+    "james webb",
+    "kennedy space center",
+    "louvre",
+    "machu picchu",
+    "mars rover",
+    "moon landing",
+    "mount everest",
+    "nasa",
+    "pyramids of giza",
+    "statue of liberty",
+    "taj mahal",
+    "titanic",
+    "voyager",
+    "white house",
+    "world war",
+    "wright brothers",
+)
+
+_PROPER_PHRASE_RE = re.compile(
+    r"\b([A-Z][a-zA-Z0-9']+(?:\s+(?:of|the|and|de|la|van|von)\s+[A-Z][a-zA-Z0-9']+|\s+[A-Z0-9][a-zA-Z0-9']+)+)\b"
+)
+_HISTORICAL_YEAR_RE = re.compile(r"\b(?:1[4-9]\d{2}|20[0-2]\d)\b")
+
+
+def detect_real_photo_entity(spoken_line: str) -> tuple[bool, Optional[str]]:
+    """Detect whether a spoken line references a real public figure, landmark, or historical event."""
+    text = spoken_line.strip()
+    if not text:
+        return False, None
+
+    lowered = text.lower()
+    for phrase in _KNOWN_REAL_PHOTO_ENTITIES:
+        if re.search(rf"\b{re.escape(phrase)}\b", lowered):
+            # Preserve casing from original text if possible.
+            match = re.search(rf"\b{re.escape(phrase)}\b", text, flags=re.IGNORECASE)
+            return True, (match.group(0) if match else phrase.title())
+
+    for match in _PROPER_PHRASE_RE.finditer(text):
+        candidate = " ".join(match.group(1).split())
+        parts = candidate.split()
+        # Drop sentence-initial stopwords/prepositions like "In Paris" -> single token.
+        while parts and parts[0].lower() in STOPWORDS:
+            parts.pop(0)
+        if len(parts) >= 2:
+            return True, " ".join(parts)
+
+    if _HISTORICAL_YEAR_RE.search(text):
+        tokens = _tokenize(text)
+        if tokens:
+            return True, " ".join(tokens[:3])
+
+    return False, None
+
+
 class StorySceneQuery(BaseModel):
     """Structured Gemini output for a single scene."""
 
@@ -53,6 +118,8 @@ class StorySceneQuery(BaseModel):
     scene_id: str
     visual_query: str = Field(..., min_length=1)
     visual_keywords: list[str] = Field(default_factory=list)
+    prefers_real_photo: bool = False
+    entity_focus: Optional[str] = None
 
 
 class StoryQueryBatch(BaseModel):
@@ -65,12 +132,14 @@ class StoryQueryBatch(BaseModel):
 
 @dataclass(frozen=True)
 class SceneVisualPlan:
-    """Resolved visual query and keywords for a scene."""
+    """Resolved visual query, keywords, and real-photo preference for a scene."""
 
     scene_id: str
     visual_query: str
     visual_keywords: list[str]
     source: VisualQuerySource
+    prefers_real_photo: bool = False
+    entity_focus: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -110,6 +179,7 @@ def extract_local_visual_queries(
     plans: dict[str, SceneVisualPlan] = {}
 
     for scene, tokens in zip(scenes, scene_tokens_list):
+        prefers_photo, entity_focus = detect_real_photo_entity(scene.spoken_line)
         tf = Counter(tokens)
         scored = sorted(
             tf.keys(),
@@ -130,12 +200,14 @@ def extract_local_visual_queries(
         if not keywords:
             keywords = ["cinematic", "lifestyle", "motion"]
 
-        query = " ".join(keywords[:4])
+        query = entity_focus if prefers_photo and entity_focus else " ".join(keywords[:4])
         plans[scene.id] = SceneVisualPlan(
             scene_id=scene.id,
             visual_query=query,
             visual_keywords=keywords[:4],
             source="fallback",
+            prefers_real_photo=prefers_photo,
+            entity_focus=entity_focus,
         )
 
     return plans
@@ -169,8 +241,9 @@ def _build_gemini_prompt(
         f"Hook mode: {settings.hook}\n\n"
         "Guidelines:\n"
         "- Return one entry per scene_id in the exact scene_id format provided.\n"
-        "- visual_query must be 3 to 7 descriptive words suited for stock video search (concrete subjects, actions, environments).\n"
+        "- visual_query must be 3 to 7 descriptive words suited for stock video or photo search (concrete subjects, actions, environments).\n"
         "- visual_keywords must contain 2 to 4 concise search keywords.\n"
+        "- Set prefers_real_photo=true and entity_focus to the named subject whenever a scene mentions a real public figure, landmark, monument, space mission, or historical event.\n"
         "- Maintain narrative continuity across adjacent scenes.\n\n"
         f"Full transcript:\n{full_transcript}\n\n"
         f"Scenes JSON:\n{json.dumps(scene_payload, ensure_ascii=False)}"
@@ -220,7 +293,7 @@ class StoryService:
             contents=prompt,
             config=types.GenerateContentConfig(
                 system_instruction=(
-                    "Return structured JSON matching the requested schema with concrete visual stock-video queries."
+                    "Return structured JSON matching the requested schema with concrete visual stock-video queries and real-photo flags."
                 ),
                 temperature=0.3,
                 response_mime_type="application/json",
@@ -289,6 +362,7 @@ class StoryService:
 
         for scene in scenes:
             item = by_id.get(scene.id)
+            fallback_plan = fallback_plans[scene.id]
             if item and item.visual_query.strip():
                 clean_query = " ".join(item.visual_query.strip().split())
                 clean_keywords = [
@@ -297,16 +371,24 @@ class StoryService:
                     if kw and kw.strip()
                 ][:5]
                 if not clean_keywords:
-                    clean_keywords = fallback_plans[scene.id].visual_keywords
+                    clean_keywords = fallback_plan.visual_keywords
+                prefers_photo = bool(item.prefers_real_photo or fallback_plan.prefers_real_photo)
+                entity_focus = (
+                    " ".join(item.entity_focus.strip().split())
+                    if item.entity_focus and item.entity_focus.strip()
+                    else fallback_plan.entity_focus
+                )
                 resolved[scene.id] = SceneVisualPlan(
                     scene_id=scene.id,
                     visual_query=clean_query,
                     visual_keywords=clean_keywords,
                     source="gemini",
+                    prefers_real_photo=prefers_photo,
+                    entity_focus=entity_focus,
                 )
             else:
                 missing_count += 1
-                resolved[scene.id] = fallback_plans[scene.id]
+                resolved[scene.id] = fallback_plan
 
         if missing_count == len(scenes):
             return StoryUnderstandingResult(

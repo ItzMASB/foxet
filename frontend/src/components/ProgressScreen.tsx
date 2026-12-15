@@ -1,6 +1,19 @@
 import { useEffect, useState } from "react";
-import { getJob, getTimeline } from "../api/client";
-import type { JobStatus, StepState, Timeline } from "../types/contract";
+import {
+  buildExportZip,
+  cancelExport,
+  getExportStatus,
+  getJob,
+  getTimeline,
+  startExport,
+} from "../api/client";
+import type {
+  ExportStatus,
+  JobStatus,
+  ResolutionPreset,
+  StepState,
+  Timeline,
+} from "../types/contract";
 
 interface ProgressScreenProps {
   initialJob: JobStatus;
@@ -26,10 +39,19 @@ export function ProgressScreen({ initialJob, onReset }: ProgressScreenProps) {
   const [pollError, setPollError] = useState<string | null>(null);
   const [showRawJson, setShowRawJson] = useState(false);
 
+  const [resolutionPreset, setResolutionPreset] =
+    useState<ResolutionPreset>("1080p");
+  const [exportStatus, setExportStatus] = useState<ExportStatus | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [startingExport, setStartingExport] = useState(false);
+  const [buildingZip, setBuildingZip] = useState(false);
+
   useEffect(() => {
     setJob(initialJob);
     setTimeline(null);
     setPollError(null);
+    setExportStatus(null);
+    setExportError(null);
   }, [initialJob]);
 
   useEffect(() => {
@@ -84,6 +106,40 @@ export function ProgressScreen({ initialJob, onReset }: ProgressScreenProps) {
     };
   }, [job.timeline_ready, job.project_id, timeline]);
 
+  useEffect(() => {
+    if (
+      !exportStatus ||
+      exportStatus.status === "completed" ||
+      exportStatus.status === "failed" ||
+      exportStatus.status === "cancelled"
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    const pollExport = async () => {
+      try {
+        const latest = await getExportStatus(exportStatus.export_id);
+        if (!cancelled) {
+          setExportStatus(latest);
+          setExportError(null);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setExportError(
+            err instanceof Error ? err.message : "Failed to poll export status"
+          );
+        }
+      }
+    };
+
+    const timer = window.setInterval(pollExport, 600);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [exportStatus]);
+
   const handleDownloadJson = () => {
     if (!timeline) {
       return;
@@ -98,6 +154,66 @@ export function ProgressScreen({ initialJob, onReset }: ProgressScreenProps) {
     link.click();
     URL.revokeObjectURL(url);
   };
+
+  const handleStartExport = async () => {
+    if (!timeline) {
+      return;
+    }
+    setStartingExport(true);
+    setExportError(null);
+    try {
+      const started = await startExport(timeline.project.id, {
+        resolution_preset: resolutionPreset,
+        fps: 30,
+      });
+      setExportStatus(started);
+    } catch (err) {
+      setExportError(
+        err instanceof Error ? err.message : "Failed to start export"
+      );
+    } finally {
+      setStartingExport(false);
+    }
+  };
+
+  const handleCancelExport = async () => {
+    if (!exportStatus) {
+      return;
+    }
+    try {
+      const updated = await cancelExport(exportStatus.export_id);
+      setExportStatus(updated);
+    } catch (err) {
+      setExportError(
+        err instanceof Error ? err.message : "Failed to cancel export"
+      );
+    }
+  };
+
+  const handleBuildZip = async () => {
+    if (!exportStatus) {
+      return;
+    }
+    setBuildingZip(true);
+    setExportError(null);
+    try {
+      const zipRes = await buildExportZip(exportStatus.export_id);
+      setExportStatus((prev) =>
+        prev
+          ? { ...prev, zip_ready: zipRes.zip_ready, zip_path: zipRes.zip_path }
+          : prev
+      );
+    } catch (err) {
+      setExportError(
+        err instanceof Error ? err.message : "Failed to build ZIP archive"
+      );
+    } finally {
+      setBuildingZip(false);
+    }
+  };
+
+  const isExportActive =
+    exportStatus?.status === "queued" || exportStatus?.status === "running";
 
   return (
     <div className="mx-auto max-w-4xl space-y-6">
@@ -210,10 +326,36 @@ export function ProgressScreen({ initialJob, onReset }: ProgressScreenProps) {
                 engine: {timeline.metadata.story_engine}
                 {timeline.metadata.gemini_model
                   ? ` (${timeline.metadata.gemini_model})`
-                  : ""}
+                  : ""}{" "}
+                · Visual mode: {timeline.metadata.visual_scoring_mode}
               </p>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                aria-label="Export resolution"
+                value={resolutionPreset}
+                onChange={(e) =>
+                  setResolutionPreset(e.target.value as ResolutionPreset)
+                }
+                disabled={isExportActive}
+                className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 focus:border-amber-400 focus:outline-none"
+              >
+                <option value="1080p">1080p</option>
+                <option value="720p">720p</option>
+                <option value="360p">360p</option>
+              </select>
+              <button
+                type="button"
+                onClick={handleStartExport}
+                disabled={startingExport || isExportActive}
+                className="rounded-lg border border-emerald-500/50 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50"
+              >
+                {startingExport
+                  ? "Starting Export..."
+                  : isExportActive
+                    ? "Exporting..."
+                    : "Export Editor Folder"}
+              </button>
               <button
                 type="button"
                 onClick={() => setShowRawJson((prev) => !prev)}
@@ -231,6 +373,88 @@ export function ProgressScreen({ initialJob, onReset }: ProgressScreenProps) {
             </div>
           </div>
 
+          {exportError && (
+            <div className="mt-4 rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-200">
+              {exportError}
+            </div>
+          )}
+
+          {exportStatus && (
+            <div className="mt-4 space-y-3 rounded-xl border border-slate-800 bg-slate-950/70 p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs text-slate-300">
+                  <span className="font-semibold text-white">
+                    Export {exportStatus.export_id}
+                  </span>{" "}
+                  · <span className="capitalize">{exportStatus.status}</span> ·{" "}
+                  {exportStatus.completed_clips}/{exportStatus.total_clips}{" "}
+                  clips
+                  {exportStatus.active_encoder
+                    ? ` · Encoder: ${exportStatus.active_encoder}`
+                    : ""}
+                  {exportStatus.eta_sec !== null && isExportActive
+                    ? ` · ETA ${exportStatus.eta_sec.toFixed(1)}s`
+                    : ""}
+                </div>
+                <div className="flex items-center gap-2">
+                  {isExportActive && (
+                    <button
+                      type="button"
+                      onClick={handleCancelExport}
+                      className="rounded-lg border border-rose-500/50 px-2.5 py-1 text-xs font-medium text-rose-200 hover:bg-rose-500/20"
+                    >
+                      Cancel Export
+                    </button>
+                  )}
+                  {exportStatus.status === "completed" && (
+                    <button
+                      type="button"
+                      onClick={handleBuildZip}
+                      disabled={buildingZip}
+                      className="rounded-lg border border-amber-400/50 bg-amber-500/15 px-2.5 py-1 text-xs font-medium text-amber-200 hover:bg-amber-500/25 disabled:opacity-50"
+                    >
+                      {buildingZip
+                        ? "Building ZIP..."
+                        : exportStatus.zip_ready
+                          ? "Rebuild ZIP"
+                          : "Build ZIP"}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">
+                <div
+                  className={`h-full transition-all duration-300 ${
+                    exportStatus.status === "failed"
+                      ? "bg-rose-500"
+                      : "bg-emerald-400"
+                  }`}
+                  style={{ width: `${exportStatus.progress_percent}%` }}
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+                <span>Output folder: {exportStatus.output_dir}</span>
+                {exportStatus.black_filler_count > 0 && (
+                  <span className="text-amber-300">
+                    Black filler fallbacks: {exportStatus.black_filler_count}
+                  </span>
+                )}
+              </div>
+
+              {exportStatus.zip_ready && exportStatus.zip_path && (
+                <p className="font-mono text-[11px] text-emerald-300">
+                  ZIP ready: {exportStatus.zip_path}
+                </p>
+              )}
+
+              {exportStatus.error && (
+                <p className="text-xs text-rose-300">{exportStatus.error}</p>
+              )}
+            </div>
+          )}
+
           {showRawJson ? (
             <pre className="mt-4 max-h-[480px] overflow-auto rounded-xl border border-slate-800 bg-slate-950 p-4 font-mono text-xs text-slate-300">
               {JSON.stringify(timeline, null, 2)}
@@ -243,7 +467,7 @@ export function ProgressScreen({ initialJob, onReset }: ProgressScreenProps) {
                   className="rounded-xl border border-slate-800 bg-slate-950/70 p-4"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <span className="font-mono text-xs font-semibold text-amber-300">
                         {scene.id}
                       </span>
@@ -254,6 +478,12 @@ export function ProgressScreen({ initialJob, onReset }: ProgressScreenProps) {
                       {scene.is_hook && (
                         <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[11px] font-medium text-amber-200">
                           Hook
+                        </span>
+                      )}
+                      {(scene.prefers_real_photo ||
+                        scene.selected_clip?.media_type === "image") && (
+                        <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[11px] font-medium text-sky-200">
+                          Real Photo
                         </span>
                       )}
                       {scene.needs_review && (
@@ -275,7 +505,7 @@ export function ProgressScreen({ initialJob, onReset }: ProgressScreenProps) {
                   <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80 pt-2.5 text-xs text-slate-400">
                     {scene.selected_clip ? (
                       <span>
-                        Selected:{" "}
+                        Selected ({scene.selected_clip.media_type}):{" "}
                         <a
                           href={scene.selected_clip.attribution.source_url}
                           target="_blank"

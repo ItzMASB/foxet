@@ -1,6 +1,10 @@
 import { useState } from "react";
 import { updateSettings } from "../api/client";
-import type { SettingsResponse, SettingsUpdateRequest } from "../types/contract";
+import type {
+  SettingsResponse,
+  SettingsUpdateRequest,
+  VisualScoringMode,
+} from "../types/contract";
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -20,6 +24,9 @@ export function SettingsModal({
   const [geminiKey, setGeminiKey] = useState("");
   const [geminiModel, setGeminiModel] = useState(
     settings?.gemini_model_override ?? ""
+  );
+  const [visualScoringMode, setVisualScoringMode] = useState<VisualScoringMode>(
+    settings?.visual_scoring_mode ?? "lite"
   );
   const [clearFlags, setClearFlags] = useState<{
     pexels: boolean;
@@ -61,6 +68,10 @@ export function SettingsModal({
     const trimmedModel = geminiModel.trim();
     if (trimmedModel !== (settings?.gemini_model_override ?? "")) {
       payload.gemini_model = trimmedModel;
+    }
+
+    if (visualScoringMode !== (settings?.visual_scoring_mode ?? "lite")) {
+      payload.visual_scoring_mode = visualScoringMode;
     }
 
     try {
@@ -259,6 +270,38 @@ export function SettingsModal({
               placeholder={`Leave blank for default (${settings?.default_gemini_model ?? "gemini-3.5-flash-lite"})`}
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-amber-400 focus:outline-none"
             />
+          </div>
+
+          <div className="space-y-1.5 border-t border-slate-800 pt-4">
+            <div className="flex items-center justify-between">
+              <span className="text-sm font-medium text-slate-200">
+                Visual Scoring Mode
+              </span>
+              <span className="text-xs text-slate-400">
+                Default: {settings?.default_visual_scoring_mode ?? "lite"}
+              </span>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              {(["lite", "full"] as const).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => setVisualScoringMode(mode)}
+                  className={`rounded-lg border px-3 py-2 text-left text-xs transition ${
+                    visualScoringMode === mode
+                      ? "border-amber-400 bg-amber-500/15 text-amber-100"
+                      : "border-slate-700 bg-slate-950 text-slate-300 hover:border-slate-500"
+                  }`}
+                >
+                  <div className="font-semibold uppercase">{mode}</div>
+                  <div className="text-[11px] text-slate-400">
+                    {mode === "full"
+                      ? "Local CLIP/SigLIP thumbnail scoring"
+                      : "Fast metadata & semantic scoring"}
+                  </div>
+                </button>
+              ))}
+            </div>
           </div>
 
           {error && (

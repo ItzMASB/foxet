@@ -1,4 +1,9 @@
 import type {
+  ExportCreateResponse,
+  ExportRequest,
+  ExportStatus,
+  ExportZipResponse,
+  FFmpegHealthReport,
   GenerationSettings,
   JobCreateResponse,
   JobStatus,
@@ -82,4 +87,66 @@ export async function getTimeline(projectId: string): Promise<Timeline> {
     throw new Error(await parseErrorMessage(response));
   }
   return (await response.json()) as Timeline;
+}
+
+export async function getFfmpegHealth(
+  recheck = false
+): Promise<FFmpegHealthReport> {
+  const query = recheck ? "?recheck=true" : "";
+  const response = await fetch(`/api/system/ffmpeg${query}`);
+  if (!response.ok) {
+    throw new Error(await parseErrorMessage(response));
+  }
+  return (await response.json()) as FFmpegHealthReport;
+}
+
+export async function startExport(
+  projectId: string,
+  payload: ExportRequest
+): Promise<ExportStatus> {
+  const response = await fetch(
+    `/api/projects/${encodeURIComponent(projectId)}/export`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }
+  );
+  if (!response.ok) {
+    throw new Error(await parseErrorMessage(response));
+  }
+  const data = (await response.json()) as ExportCreateResponse;
+  return data.export;
+}
+
+export async function getExportStatus(exportId: string): Promise<ExportStatus> {
+  const response = await fetch(`/api/exports/${encodeURIComponent(exportId)}`);
+  if (!response.ok) {
+    throw new Error(await parseErrorMessage(response));
+  }
+  return (await response.json()) as ExportStatus;
+}
+
+export async function cancelExport(exportId: string): Promise<ExportStatus> {
+  const response = await fetch(
+    `/api/exports/${encodeURIComponent(exportId)}/cancel`,
+    { method: "POST" }
+  );
+  if (!response.ok) {
+    throw new Error(await parseErrorMessage(response));
+  }
+  return (await response.json()) as ExportStatus;
+}
+
+export async function buildExportZip(
+  exportId: string
+): Promise<ExportZipResponse> {
+  const response = await fetch(
+    `/api/exports/${encodeURIComponent(exportId)}/zip`,
+    { method: "POST" }
+  );
+  if (!response.ok) {
+    throw new Error(await parseErrorMessage(response));
+  }
+  return (await response.json()) as ExportZipResponse;
 }

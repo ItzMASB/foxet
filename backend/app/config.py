@@ -9,7 +9,7 @@ from typing import Optional
 
 from platformdirs import user_data_dir
 
-TIMELINE_SCHEMA_VERSION = "1.0.0"
+TIMELINE_SCHEMA_VERSION = "1.1.0"
 ALLOWED_BIND_HOST = "127.0.0.1"
 ALLOWED_TRUSTED_HOSTS: tuple[str, ...] = ("127.0.0.1", "localhost")
 DEFAULT_PORT = 8000
@@ -21,6 +21,9 @@ AVAILABLE_GEMINI_MODELS: tuple[str, ...] = (
     "gemini-3.5-flash-lite",
     "gemini-4-hydrogen",
 )
+DEFAULT_VISUAL_SCORING_MODE = "lite"
+BENCHMARK_CACHE_TTL_SECONDS = 7 * 24 * 60 * 60
+DEFAULT_EXPORT_FPS = 30
 
 LOW_MATCH_SCORE_THRESHOLD = 0.45
 MIN_ALTERNATES_PER_SCENE = 3
@@ -136,6 +139,12 @@ class AppConfig:
     gemini_model: str = field(
         default_factory=lambda: os.getenv("FOXET_GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
     )
+    visual_scoring_mode: str = field(
+        default_factory=lambda: (
+            os.getenv("FOXET_VISUAL_SCORING_MODE", DEFAULT_VISUAL_SCORING_MODE).strip().lower()
+            or DEFAULT_VISUAL_SCORING_MODE
+        )
+    )
 
     def __post_init__(self) -> None:
         self.data_dir = Path(self.data_dir).expanduser().resolve()
@@ -146,6 +155,12 @@ class AppConfig:
         if not (1 <= int(self.port) <= 65535):
             raise ValueError(f"Port must be between 1 and 65535, got {self.port}.")
         self.port = int(self.port)
+        mode = self.visual_scoring_mode.strip().lower()
+        if mode not in {"full", "lite"}:
+            raise ValueError(
+                f"Unsupported visual_scoring_mode '{self.visual_scoring_mode}'. Expected 'full' or 'lite'."
+            )
+        self.visual_scoring_mode = mode
 
     @property
     def config_file(self) -> Path:
@@ -159,10 +174,19 @@ class AppConfig:
     def projects_dir(self) -> Path:
         return self.data_dir / "projects"
 
+    @property
+    def exports_dir(self) -> Path:
+        return self.data_dir / "exports"
+
+    @property
+    def ffmpeg_cache_file(self) -> Path:
+        return self.data_dir / "ffmpeg_benchmark_cache.json"
+
     def ensure_directories(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
         self.projects_dir.mkdir(parents=True, exist_ok=True)
+        self.exports_dir.mkdir(parents=True, exist_ok=True)
 
     def resolve_whisper_runtime(self) -> WhisperRuntimeConfig:
         return resolve_whisper_runtime(

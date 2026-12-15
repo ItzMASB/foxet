@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://foxet.local/schemas/timeline/1.0.0/timeline.schema.json",
+  "$id": "https://foxet.local/schemas/timeline/1.1.0/timeline.schema.json",
   "title": "FoxetTimeline",
   "$defs": {
     "AudioSource": {
@@ -82,7 +82,7 @@
     },
     "MediaClip": {
       "additionalProperties": false,
-      "description": "Normalized stock media candidate returned by Pexels or Pixabay.",
+      "description": "Normalized commercial-safe stock video or real-photo candidate.",
       "properties": {
         "id": {
           "minLength": 1,
@@ -92,7 +92,11 @@
         "provider": {
           "enum": [
             "pexels",
-            "pixabay"
+            "pixabay",
+            "openverse",
+            "wikimedia",
+            "wikipedia",
+            "nasa"
           ],
           "title": "Provider",
           "type": "string"
@@ -124,9 +128,28 @@
           "title": "Title"
         },
         "video_url": {
-          "minLength": 1,
-          "title": "Video Url",
-          "type": "string"
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Video Url"
+        },
+        "image_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Image Url"
         },
         "preview_url": {
           "anyOf": [
@@ -153,9 +176,17 @@
           "title": "Thumbnail Url"
         },
         "duration_sec": {
-          "exclusiveMinimum": 0.0,
-          "title": "Duration Sec",
-          "type": "number"
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Duration Sec"
         },
         "trim_start_sec": {
           "default": 0.0,
@@ -184,6 +215,20 @@
           "title": "Match Score",
           "type": "number"
         },
+        "visual_score": {
+          "anyOf": [
+            {
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Visual Score"
+        },
         "attribution": {
           "$ref": "#/$defs/SourceAttribution"
         }
@@ -192,8 +237,6 @@
         "id",
         "provider",
         "provider_id",
-        "video_url",
-        "duration_sec",
         "width",
         "height",
         "aspect_ratio",
@@ -311,6 +354,23 @@
           "title": "Visual Keywords",
           "type": "array"
         },
+        "prefers_real_photo": {
+          "default": false,
+          "title": "Prefers Real Photo",
+          "type": "boolean"
+        },
+        "entity_focus": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Entity Focus"
+        },
         "selected_clip": {
           "anyOf": [
             {
@@ -375,12 +435,16 @@
     },
     "SourceAttribution": {
       "additionalProperties": false,
-      "description": "Attribution metadata required for stock media sources.",
+      "description": "Attribution metadata required for stock and public-domain media sources.",
       "properties": {
         "provider": {
           "enum": [
             "pexels",
-            "pixabay"
+            "pixabay",
+            "openverse",
+            "wikimedia",
+            "wikipedia",
+            "nasa"
           ],
           "title": "Provider",
           "type": "string"
@@ -498,11 +562,24 @@
           "default": null,
           "title": "Gemini Model"
         },
+        "visual_scoring_mode": {
+          "default": "lite",
+          "enum": [
+            "full",
+            "lite"
+          ],
+          "title": "Visual Scoring Mode",
+          "type": "string"
+        },
         "providers_queried": {
           "items": {
             "enum": [
               "pexels",
-              "pixabay"
+              "pixabay",
+              "openverse",
+              "wikimedia",
+              "wikipedia",
+              "nasa"
             ],
             "type": "string"
           },
@@ -530,8 +607,8 @@
   "description": "Versioned root contract persisted to timeline.json.",
   "properties": {
     "schema_version": {
-      "const": "1.0.0",
-      "default": "1.0.0",
+      "const": "1.1.0",
+      "default": "1.1.0",
       "title": "Schema Version",
       "type": "string"
     },

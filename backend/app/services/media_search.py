@@ -1,4 +1,4 @@
-"""Parallel stock media search across Pexels and Pixabay with rate limiting and deduplication."""
+"""Parallel stock & real-photo media search with licensing guard, visual judging, and hook-first deduplication."""
 
 from __future__ import annotations
 
@@ -6,10 +6,15 @@ import asyncio
 import re
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Optional
+from urllib.parse import urlparse
 
 import httpx
 
-from app.config import LOW_MATCH_SCORE_THRESHOLD, MIN_ALTERNATES_PER_SCENE
+from app.config import (
+    DEFAULT_VISUAL_SCORING_MODE,
+    LOW_MATCH_SCORE_THRESHOLD,
+    MIN_ALTERNATES_PER_SCENE,
+)
 from app.models.settings import StoredSettings
 from app.models.timeline import (
     GenerationSettings,
@@ -17,9 +22,18 @@ from app.models.timeline import (
     MediaProvider,
     SourceAttribution,
     VideoFormat,
+    VisualScoringMode,
 )
+from app.services.licensing import normalize_commercial_license
 from app.services.pacing import PacedScene
+from app.services.photo_providers import (
+    search_nasa,
+    search_openverse,
+    search_wikimedia,
+    search_wikipedia,
+)
 from app.services.story import SceneVisualPlan
+from app.services.visual_judge import VisualJudge
 
 PEXELS_SEARCH_URL = "https://api.pexels.com/videos/search"
 PIXABAY_SEARCH_URL = "https://pixabay.com/api/videos/"
@@ -57,15 +71,24 @@ class SceneMediaMatch:
 
 @dataclass(frozen=True)
 class MediaSearchBatchResult:
-    """Aggregated stock media results across all scenes."""
+    """Aggregated stock & photo media results across all scenes."""
 
     matches_by_scene_id: dict[str, SceneMediaMatch]
     providers_queried: list[MediaProvider]
+    visual_scoring_mode: VisualScoringMode
     warnings: list[str]
 
 
 def _tokenize_text(text: str) -> set[str]:
     return {tok for tok in re.findall(r"[a-zA-Z0-9]+", text.lower()) if len(tok) >= 2}
+
+
+def _canonical_asset_key(clip: MediaClip) -> str:
+    url = clip.primary_asset_url()
+    if not url:
+        return clip.id
+    parsed = urlparse(url)
+    return f"{parsed.scheme}://{parsed.netloc}{parsed.path}".lower()
 
 
 def _compute_match_score(
@@ -118,6 +141,10 @@ def _normalize_pexels_videos(
     video_format: VideoFormat,
 ) -> list[MediaClip]:
     clips: list[MediaClip] = []
+    license_name = normalize_commercial_license("Pexels License")
+    if not license_name:
+        return clips
+
     for item in payload.get("videos") or []:
         provider_id = str(item.get("id") or "").strip()
         if not provider_id:
@@ -179,7 +206,7 @@ def _normalize_pexels_videos(
                     creator_name=creator_name,
                     creator_url=str(creator_url) if creator_url else None,
                     source_url=source_url,
-                    license="Pexels License",
+                    license=license_name,
                 ),
             )
         )
@@ -195,6 +222,10 @@ def _normalize_pixabay_videos(
     video_format: VideoFormat,
 ) -> list[MediaClip]:
     clips: list[MediaClip] = []
+    license_name = normalize_commercial_license("Pixabay Content License")
+    if not license_name:
+        return clips
+
     for hit in payload.get("hits") or []:
         provider_id = str(hit.get("id") or "").strip()
         if not provider_id:
@@ -264,7 +295,7 @@ def _normalize_pixabay_videos(
                     creator_name=creator_name,
                     creator_url=creator_url,
                     source_url=source_url,
-                    license="Pixabay Content License",
+                    license=license_name,
                 ),
             )
         )
@@ -283,18 +314,22 @@ def _parse_retry_after(header_value: Optional[str], attempt: int) -> float:
 
 
 class MediaSearchService:
-    """Async parallel stock media search service with rate limiting and cross-scene deduplication."""
+    """Async parallel stock & photo search service with visual judging and hook-first deduplication."""
 
     def __init__(
         self,
         *,
         http_client: Optional[httpx.AsyncClient] = None,
         sleep_fn: Optional[Callable[[float], Awaitable[None]]] = None,
+        visual_judge: Optional[VisualJudge] = None,
+        default_visual_scoring_mode: VisualScoringMode = DEFAULT_VISUAL_SCORING_MODE,
         max_attempts: int = 3,
         max_concurrency_per_provider: int = 3,
     ) -> None:
         self._http_client = http_client
         self._sleep_fn = sleep_fn or asyncio.sleep
+        self._visual_judge = visual_judge or VisualJudge(http_client=http_client)
+        self._default_visual_scoring_mode: VisualScoringMode = default_visual_scoring_mode
         self._max_attempts = max(1, max_attempts)
         self._max_concurrency = max(1, max_concurrency_per_provider)
 
@@ -413,7 +448,7 @@ class MediaSearchService:
             video_format=video_format,
         )
 
-    async def _query_enabled_providers(
+    async def _query_providers_for_scene(
         self,
         client: httpx.AsyncClient,
         semaphores: dict[MediaProvider, asyncio.Semaphore],
@@ -421,13 +456,39 @@ class MediaSearchService:
         pexels_key: str,
         pixabay_key: str,
         query: str,
+        photo_query: str,
         keywords: list[str],
         scene_duration: float,
         video_format: VideoFormat,
+        prefers_real_photo: bool,
+        providers_used: set[MediaProvider],
         warnings: list[str],
     ) -> list[MediaClip]:
         tasks: list[tuple[MediaProvider, Awaitable[list[MediaClip]]]] = []
+
+        if prefers_real_photo:
+            for provider_name, fn in (
+                ("wikipedia", search_wikipedia),
+                ("wikimedia", search_wikimedia),
+                ("nasa", search_nasa),
+                ("openverse", search_openverse),
+            ):
+                providers_used.add(provider_name)  # type: ignore[arg-type]
+                tasks.append(
+                    (
+                        provider_name,  # type: ignore[arg-type]
+                        fn(
+                            client,
+                            semaphores[provider_name],  # type: ignore[index]
+                            photo_query,
+                            self._sleep_fn,
+                            self._max_attempts,
+                        ),
+                    )
+                )
+
         if pexels_key and "pexels" not in disabled_providers:
+            providers_used.add("pexels")
             tasks.append(
                 (
                     "pexels",
@@ -443,7 +504,9 @@ class MediaSearchService:
                     ),
                 )
             )
+
         if pixabay_key and "pixabay" not in disabled_providers:
+            providers_used.add("pixabay")
             tasks.append(
                 (
                     "pixabay",
@@ -482,17 +545,17 @@ class MediaSearchService:
         settings: GenerationSettings,
         stored_settings: StoredSettings,
     ) -> MediaSearchBatchResult:
-        """Query Pexels & Pixabay in parallel, deduplicate across scenes, and save >=3 alternates."""
+        """Query stock & public-photo providers in parallel, judge candidates, and assign hook-first."""
         pexels_key = (stored_settings.pexels_api_key or "").strip()
         pixabay_key = (stored_settings.pixabay_api_key or "").strip()
+        scoring_mode: VisualScoringMode = (
+            stored_settings.visual_scoring_mode or self._default_visual_scoring_mode
+        )
+        any_real_photo_scene = any(
+            visual_plans[scene.id].prefers_real_photo for scene in scenes
+        )
 
-        providers_queried: list[MediaProvider] = []
-        if pexels_key:
-            providers_queried.append("pexels")
-        if pixabay_key:
-            providers_queried.append("pixabay")
-
-        if not providers_queried:
+        if not pexels_key and not pixabay_key and not any_real_photo_scene:
             return MediaSearchBatchResult(
                 matches_by_scene_id={
                     scene.id: SceneMediaMatch(
@@ -503,33 +566,52 @@ class MediaSearchService:
                     for scene in scenes
                 },
                 providers_queried=[],
+                visual_scoring_mode=scoring_mode,
                 warnings=[
                     "Neither Pexels nor Pixabay API key is configured; scenes marked needs_review=true."
                 ],
             )
 
         warnings: list[str] = []
+        if not pexels_key and not pixabay_key and any_real_photo_scene:
+            warnings.append(
+                "Neither Pexels nor Pixabay API key is configured; querying public real-photo providers only."
+            )
+
         disabled_providers: set[MediaProvider] = set()
+        providers_used: set[MediaProvider] = set()
+        all_providers: tuple[MediaProvider, ...] = (
+            "pexels",
+            "pixabay",
+            "openverse",
+            "wikimedia",
+            "wikipedia",
+            "nasa",
+        )
         semaphores: dict[MediaProvider, asyncio.Semaphore] = {
-            "pexels": asyncio.Semaphore(self._max_concurrency),
-            "pixabay": asyncio.Semaphore(self._max_concurrency),
+            provider: asyncio.Semaphore(self._max_concurrency)
+            for provider in all_providers
         }
 
         async def _gather_for_scene(
             client: httpx.AsyncClient,
             scene: PacedScene,
-        ) -> list[MediaClip]:
+        ) -> tuple[str, list[MediaClip]]:
             plan = visual_plans[scene.id]
-            clips = await self._query_enabled_providers(
+            photo_query = (plan.entity_focus or plan.visual_query).strip()
+            clips = await self._query_providers_for_scene(
                 client,
                 semaphores,
                 disabled_providers,
                 pexels_key,
                 pixabay_key,
                 plan.visual_query,
+                photo_query,
                 plan.visual_keywords,
                 scene.duration_sec,
                 settings.format,
+                plan.prefers_real_photo,
+                providers_used,
                 warnings,
             )
 
@@ -539,20 +621,22 @@ class MediaSearchService:
                 if existing is None or clip.match_score > existing.match_score:
                     unique_by_id[clip.id] = clip
 
-            # Broaden search using concise keywords if fewer than 1 selected + 3 alternates exist.
             if len(unique_by_id) < 1 + MIN_ALTERNATES_PER_SCENE and plan.visual_keywords:
                 broad_query = " ".join(plan.visual_keywords[:2]).strip()
                 if broad_query and broad_query.lower() != plan.visual_query.lower():
-                    extra_clips = await self._query_enabled_providers(
+                    extra_clips = await self._query_providers_for_scene(
                         client,
                         semaphores,
                         disabled_providers,
                         pexels_key,
                         pixabay_key,
                         broad_query,
+                        broad_query,
                         plan.visual_keywords,
                         scene.duration_sec,
                         settings.format,
+                        plan.prefers_real_photo,
+                        providers_used,
                         warnings,
                     )
                     for clip in extra_clips:
@@ -560,43 +644,80 @@ class MediaSearchService:
                         if existing is None or clip.match_score > existing.match_score:
                             unique_by_id[clip.id] = clip
 
-            return sorted(
-                unique_by_id.values(),
-                key=lambda c: (c.match_score, c.id),
-                reverse=True,
-            )
+            return scene.id, list(unique_by_id.values())
 
         if self._http_client is not None:
-            per_scene_pools = await asyncio.gather(
+            gathered = await asyncio.gather(
                 *(_gather_for_scene(self._http_client, scene) for scene in scenes)
             )
         else:
             async with httpx.AsyncClient(timeout=20.0) as managed_client:
-                per_scene_pools = await asyncio.gather(
+                gathered = await asyncio.gather(
                     *(_gather_for_scene(managed_client, scene) for scene in scenes)
                 )
 
-        # Deterministic sequential deduplication of selected_clip across scenes.
+        raw_pools = {scene_id: clips for scene_id, clips in gathered}
+        judging_result = await self._visual_judge.score_candidates(
+            mode=scoring_mode,
+            scenes=scenes,
+            visual_plans=visual_plans,
+            pools_by_scene_id=raw_pools,
+            video_format=settings.format,
+        )
+        warnings.extend(judging_result.warnings)
+
+        # Priority assignment: hook scenes (is_hook=True) get first pick, then real-photo scenes, then others.
+        prioritized_scenes = sorted(
+            scenes,
+            key=lambda s: (
+                not s.is_hook,
+                not visual_plans[s.id].prefers_real_photo,
+                s.index,
+            ),
+        )
+
         used_selected_ids: set[str] = set()
+        used_asset_keys: set[str] = set()
         matches_by_scene_id: dict[str, SceneMediaMatch] = {}
 
-        for scene, pool in zip(scenes, per_scene_pools):
+        for scene in prioritized_scenes:
+            plan = visual_plans[scene.id]
+            pool = judging_result.pools_by_scene_id.get(scene.id, [])
+
+            if plan.prefers_real_photo:
+                ordered_pool = sorted(
+                    pool,
+                    key=lambda c: (c.media_type == "image", c.match_score, c.id),
+                    reverse=True,
+                )
+            else:
+                ordered_pool = pool
+
             selected_clip: Optional[MediaClip] = None
-            for candidate in pool:
-                if candidate.id not in used_selected_ids:
+            for candidate in ordered_pool:
+                asset_key = _canonical_asset_key(candidate)
+                if (
+                    candidate.id not in used_selected_ids
+                    and asset_key not in used_asset_keys
+                ):
                     selected_clip = candidate
                     used_selected_ids.add(candidate.id)
+                    used_asset_keys.add(asset_key)
                     break
 
             remaining = [
                 candidate
-                for candidate in pool
+                for candidate in ordered_pool
                 if selected_clip is None or candidate.id != selected_clip.id
             ]
-            # Prefer clips not yet selected by earlier scenes as alternates, keeping up to 5.
             remaining_sorted = sorted(
                 remaining,
-                key=lambda c: (c.id not in used_selected_ids, c.match_score, c.id),
+                key=lambda c: (
+                    c.id not in used_selected_ids
+                    and _canonical_asset_key(c) not in used_asset_keys,
+                    c.match_score,
+                    c.id,
+                ),
                 reverse=True,
             )
             alternates = remaining_sorted[: max(MIN_ALTERNATES_PER_SCENE, 5)]
@@ -615,10 +736,12 @@ class MediaSearchService:
                 needs_review=needs_review,
             )
 
-        # Deduplicate warnings while preserving order.
-        unique_warnings = list(dict.fromkeys(warnings))
+        ordered_providers: list[MediaProvider] = [
+            p for p in all_providers if p in providers_used
+        ]
         return MediaSearchBatchResult(
             matches_by_scene_id=matches_by_scene_id,
-            providers_queried=providers_queried,
-            warnings=unique_warnings,
+            providers_queried=ordered_providers,
+            visual_scoring_mode=judging_result.effective_mode,
+            warnings=list(dict.fromkeys(warnings)),
         )
