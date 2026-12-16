@@ -24,6 +24,7 @@ MediaProvider = Literal[
     "pexels",
 ]
 MediaType = Literal["video", "image"]
+PreferredMediaType = Literal["video", "real_photo"]
 VisualQuerySource = Literal["gemini", "fallback"]
 StoryEngine = Literal["gemini", "local_fallback"]
 VisualScoringMode = Literal["gemini_vision", "full", "lite"]
@@ -133,6 +134,7 @@ class Scene(BaseModel):
     visual_query: str = Field(..., min_length=1)
     visual_query_source: VisualQuerySource
     visual_keywords: list[str] = Field(default_factory=list)
+    preferred_media_type: PreferredMediaType = "video"
     prefers_real_photo: bool = False
     entity_focus: Optional[str] = None
     fallback_query: Optional[str] = None
@@ -142,6 +144,20 @@ class Scene(BaseModel):
     source_attribution: Optional[SourceAttribution] = None
     needs_review: bool = False
     review_reason: Optional[str] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def sync_preferred_media_fields(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        copied = dict(data)
+        has_pref_type = "preferred_media_type" in copied and copied["preferred_media_type"] is not None
+        has_real_flag = "prefers_real_photo" in copied and copied["prefers_real_photo"] is not None
+        if not has_pref_type and has_real_flag:
+            copied["preferred_media_type"] = "real_photo" if copied["prefers_real_photo"] else "video"
+        elif has_pref_type and not has_real_flag:
+            copied["prefers_real_photo"] = copied["preferred_media_type"] == "real_photo"
+        return copied
 
     @model_validator(mode="after")
     def validate_scene_invariants(self) -> Scene:

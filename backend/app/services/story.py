@@ -13,7 +13,12 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.config import AppConfig
 from app.models.settings import StoredSettings
-from app.models.timeline import GenerationSettings, StoryEngine, VisualQuerySource
+from app.models.timeline import (
+    GenerationSettings,
+    PreferredMediaType,
+    StoryEngine,
+    VisualQuerySource,
+)
 from app.services.llm_router import LLMRouter, LLMRouterError, LLMRouterSession
 from app.services.pacing import PacedScene
 
@@ -51,6 +56,7 @@ _KNOWN_REAL_PHOTO_ENTITIES: tuple[str, ...] = (
     "apollo",
     "berlin wall",
     "big ben",
+    "carl sagan",
     "colosseum",
     "eiffel tower",
     "gettysburg",
@@ -65,10 +71,13 @@ _KNOWN_REAL_PHOTO_ENTITIES: tuple[str, ...] = (
     "moon landing",
     "mount everest",
     "nasa",
+    "pale blue dot",
     "pyramids of giza",
     "statue of liberty",
     "taj mahal",
     "titanic",
+    "voyager 1",
+    "voyager 2",
     "voyager",
     "white house",
     "world war",
@@ -118,7 +127,8 @@ class StorySceneQuery(BaseModel):
     visual_query: str = Field(..., min_length=1)
     fallback_query: Optional[str] = None
     visual_keywords: list[str] = Field(default_factory=list)
-    prefers_real_photo: bool = False
+    preferred_media_type: Optional[PreferredMediaType] = None
+    prefers_real_photo: Optional[bool] = None
     entity_focus: Optional[str] = None
 
 
@@ -133,7 +143,7 @@ class StoryQueryBatch(BaseModel):
 
 @dataclass(frozen=True)
 class SceneVisualPlan:
-    """Resolved visual query, thematic fallback query, keywords, and real-photo preference."""
+    """Resolved visual query, thematic fallback query, keywords, and preferred media routing."""
 
     scene_id: str
     visual_query: str
@@ -142,6 +152,13 @@ class SceneVisualPlan:
     fallback_query: str = ""
     prefers_real_photo: bool = False
     entity_focus: Optional[str] = None
+    preferred_media_type: PreferredMediaType = "video"
+
+    def __post_init__(self) -> None:
+        if self.preferred_media_type == "real_photo" and not self.prefers_real_photo:
+            object.__setattr__(self, "prefers_real_photo", True)
+        elif self.prefers_real_photo and self.preferred_media_type != "real_photo":
+            object.__setattr__(self, "preferred_media_type", "real_photo")
 
 
 @dataclass(frozen=True)
@@ -275,6 +292,7 @@ def extract_local_visual_queries(
             visual_keywords=keywords[:4],
             source="fallback",
             fallback_query=fallback_query,
+            preferred_media_type="real_photo" if prefers_photo else "video",
             prefers_real_photo=prefers_photo,
             entity_focus=entity_focus,
         )
@@ -312,7 +330,9 @@ def _build_story_prompt(
         "- NEVER emit isolated ambiguous single words like 'giant', 'back', 'home', or 'tiny'.\n"
         "- fallback_query MUST be a broader 2 to 3 word thematic backup phrase grounded in story_theme.\n"
         "- visual_keywords must contain 2 to 4 concrete search words.\n"
-        "- Set prefers_real_photo=true and entity_focus to the specific subject whenever a scene mentions a real public figure, landmark, monument, space mission, or historical event.\n\n"
+        "- Classify EVERY scene with preferred_media_type ('video' or 'real_photo'), targeting ~70-80% 'video' and ~20-30% 'real_photo':\n"
+        "  * Choose 'real_photo' (with prefers_real_photo=true and entity_focus set to the canonical subject) ONLY for specific named people, iconic historical objects/photographs, or unique documentary subjects (e.g., Voyager 1, Carl Sagan, Pale Blue Dot, Apollo 11, real satellite maps).\n"
+        "  * Choose 'video' (with prefers_real_photo=false) for action, movement, atmosphere, and general concepts (e.g., rocket launching, bustling city traffic, starry night sky, swirling planet, computer screens).\n\n"
         f"Full transcript:\n{full_transcript}\n\n"
         f"Scenes JSON:\n{json.dumps(scene_payload, ensure_ascii=False)}"
     )
@@ -421,11 +441,18 @@ class StoryService:
                     backup_tokens=theme_tokens,
                 )
 
-                prefers_photo = bool(item.prefers_real_photo or fallback_plan.prefers_real_photo)
+                if item.preferred_media_type in ("video", "real_photo"):
+                    prefers_photo = item.preferred_media_type == "real_photo"
+                elif item.prefers_real_photo is not None:
+                    prefers_photo = bool(item.prefers_real_photo)
+                else:
+                    prefers_photo = fallback_plan.prefers_real_photo
+                resolved_media_type: PreferredMediaType = "real_photo" if prefers_photo else "video"
+
                 entity_focus = (
                     " ".join(item.entity_focus.strip().split())
                     if item.entity_focus and item.entity_focus.strip()
-                    else fallback_plan.entity_focus
+                    else (fallback_plan.entity_focus if prefers_photo else None)
                 )
                 resolved[scene.id] = SceneVisualPlan(
                     scene_id=scene.id,
@@ -433,6 +460,7 @@ class StoryService:
                     visual_keywords=clean_keywords,
                     source="gemini",
                     fallback_query=clean_fallback,
+                    preferred_media_type=resolved_media_type,
                     prefers_real_photo=prefers_photo,
                     entity_focus=entity_focus,
                 )

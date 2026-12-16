@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import re
+import socket
+import threading
 from typing import Any, Awaitable, Callable, Optional
+from urllib.parse import quote, urlparse
 
 import httpx
 
@@ -15,6 +18,7 @@ from app.services.licensing import normalize_commercial_license
 OPENVERSE_API_URL = "https://api.openverse.org/v1/images/"
 WIKIMEDIA_API_URL = "https://commons.wikimedia.org/w/api.php"
 WIKIPEDIA_API_URL = "https://en.wikipedia.org/w/api.php"
+WIKIPEDIA_REST_SUMMARY_URL = "https://en.wikipedia.org/api/rest_v1/page/summary"
 NASA_IMAGES_API_URL = "https://images-api.nasa.gov/search"
 SMITHSONIAN_API_URL = "https://api.si.edu/openaccess/api/v1.0/search"
 EUROPEANA_API_URL = "https://api.europeana.eu/record/v2/search.json"
@@ -22,15 +26,30 @@ EUROPEANA_API_URL = "https://api.europeana.eu/record/v2/search.json"
 FOXET_HTTP_USER_AGENT = FOXET_USER_AGENT
 RASTER_MIME_TYPES: frozenset[str] = frozenset({"image/jpeg", "image/jpg", "image/png", "image/webp"})
 _RASTER_EXT_RE = re.compile(r"\.(?:jpe?g|png|webp)(?:$|\?)", re.IGNORECASE)
+_BAD_ASSET_URL_RE = re.compile(r"\.(?:svg|pdf|tiff?|gif)(?:$|\?)", re.IGNORECASE)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _NASA_RESTRICTED_RE = re.compile(
     r"(non[-_\s]?commercial|all\s+rights\s+reserved|copyrighted|fair[-_\s]?use|restricted)",
     re.IGNORECASE,
 )
 _JUNK_OR_AI_PHOTO_RE = re.compile(
-    r"\b(?:lego|toys?|sculptures?|statues?|memes?|screenshots?|illustrations?|"
-    r"drawings?|cartoons?|vectors?|3d[-_\s]?renders?|cgi|ai[-_\s]?generated|"
-    r"midjourney|stable[-_\s]?diffusion|dall[-_\s]?e|dalle|clipart|sketch(?:es)?)\b",
+    r"\b(?:lego|toys?|memes?|screenshots?|cartoons?|vectors?|3d[-_\s]?renders?|"
+    r"cgi|ai[-_\s]?generated|midjourney|stable[-_\s]?diffusion|dall[-_\s]?e|dalle|clipart)\b",
+    re.IGNORECASE,
+)
+_HISTORICAL_ARTWORK_RE = re.compile(
+    r"\b(?:engravings?|engraved|etchings?|etched|paintings?|painted|lithographs?|lithography|"
+    r"chromolithographs?|woodcuts?|woodblocks?|watercolou?rs?|oil\s+on\s+(?:canvas|panel|wood)|"
+    r"tempera|pinxt|pinxit|sculp|sculpsit|delin|fecit|museum\s+prints?|prints?|drawings?|"
+    r"sketch(?:es)?|frescoe?s?|murals?|statues?|sculptures?|manuscripts?|codex|"
+    r"illustrations?|mezzotints?|aquatints?|copperplates?)\b",
+    re.IGNORECASE,
+)
+_ARTWORK_INTENT_RE = re.compile(
+    r"\b(?:paintings?|artworks?|fine\s+art|art\s+history|artists?|sculptures?|statues?|"
+    r"frescoe?s?|murals?|engravings?|etchings?|lithographs?|woodcuts?|watercolou?rs?|"
+    r"oil\s+on\s+(?:canvas|panel|wood)|manuscripts?|museum\s+prints?|art\s+prints?|"
+    r"drawings?|sketch(?:es)?|illustrations?|art\s+gallery)\b",
     re.IGNORECASE,
 )
 _NASA_EVENT_PR_RE = re.compile(
@@ -49,6 +68,117 @@ OPENVERSE_ASPECT_RATIOS: dict[VideoFormat, str] = {
     "1:1": "square",
 }
 
+_DNS_CONNECT_MARKERS: tuple[str, ...] = (
+    "getaddrinfo failed",
+    "name or service not known",
+    "nodename nor servname",
+    "temporary failure in name resolution",
+    "failed to resolve",
+    "could not resolve host",
+    "connection refused",
+    "connecterror",
+    "network is unreachable",
+    "no route to host",
+)
+
+
+class ProviderConnectionError(RuntimeError):
+    """Raised when a media/photo provider hits a DNS or network connectivity failure."""
+
+    def __init__(self, provider: MediaProvider, reason: str) -> None:
+        super().__init__(reason)
+        self.provider = provider
+        self.reason = reason
+
+
+class ProviderPausedError(RuntimeError):
+    """Raised immediately when a provider has already been paused by the circuit breaker."""
+
+    def __init__(self, provider: MediaProvider) -> None:
+        super().__init__(f"{provider} paused for the remainder of this job due to repeated connection errors.")
+        self.provider = provider
+
+
+def is_dns_or_connect_error(exc: BaseException) -> bool:
+    """Return True when exc represents a DNS lookup or socket connection failure."""
+    seen: set[int] = set()
+    curr: Optional[BaseException] = exc
+    while curr is not None and id(curr) not in seen:
+        seen.add(id(curr))
+        if isinstance(
+            curr,
+            (
+                ProviderConnectionError,
+                httpx.ConnectError,
+                httpx.ConnectTimeout,
+                socket.gaierror,
+                ConnectionError,
+            ),
+        ):
+            return True
+        msg = str(curr).lower()
+        if any(marker in msg for marker in _DNS_CONNECT_MARKERS):
+            return True
+        curr = curr.__cause__ or curr.__context__
+    return False
+
+
+class ProviderCircuitBreaker:
+    """Per-job circuit breaker pausing a provider after repeated DNS/connection failures."""
+
+    def __init__(self, *, max_connection_failures: int = 2) -> None:
+        self._max_failures = max(1, max_connection_failures)
+        self._lock = threading.Lock()
+        self._failure_counts: dict[MediaProvider, int] = {}
+        self._paused: set[MediaProvider] = set()
+        self._single_errors: dict[MediaProvider, str] = {}
+        self._pause_warnings: dict[MediaProvider, str] = {}
+
+    def is_paused(self, provider: MediaProvider) -> bool:
+        with self._lock:
+            return provider in self._paused
+
+    def record_connection_failure(self, provider: MediaProvider, error_text: str) -> bool:
+        """Record a DNS/connect error; returns True once threshold pauses the provider."""
+        clean_reason = " ".join((error_text or "").split())[:160] or "connection error"
+        with self._lock:
+            if provider in self._paused:
+                return True
+            count = self._failure_counts.get(provider, 0) + 1
+            self._failure_counts[provider] = count
+            if count >= self._max_failures:
+                self._paused.add(provider)
+                self._single_errors.pop(provider, None)
+                self._pause_warnings[provider] = (
+                    f"{provider} paused for the rest of this job after {count} "
+                    f"DNS/connection failures ({clean_reason})."
+                )
+                return True
+            self._single_errors.setdefault(
+                provider,
+                f"{provider} search warning (connection failure): {clean_reason}",
+            )
+            return False
+
+    def collect_warnings(self) -> list[str]:
+        """Return one concise deduplicated warning per affected provider."""
+        with self._lock:
+            warnings = list(self._pause_warnings.values())
+            for provider, msg in self._single_errors.items():
+                if provider not in self._paused:
+                    warnings.append(msg)
+            return list(dict.fromkeys(warnings))
+
+
+def scene_requests_artwork(
+    spoken_line: str = "",
+    story_theme: Optional[str] = None,
+    visual_query: str = "",
+) -> bool:
+    """Return True only when the scene or theme explicitly calls for art, paintings, or museum artwork."""
+    combined = " ".join(part for part in (spoken_line, story_theme or "", visual_query) if part)
+    return bool(_ARTWORK_INTENT_RE.search(combined))
+
 
 def _strip_html(text: str) -> str:
     return " ".join(_HTML_TAG_RE.sub(" ", text).split()).strip()
@@ -64,9 +194,18 @@ def _redact_secrets(text: str, secrets: tuple[str, ...]) -> str:
     return sanitized
 
 
-def _is_junk_or_ai_text(*texts: Any) -> bool:
+def is_non_photo_or_artwork(*texts: Any, allow_artwork: bool = False) -> bool:
+    """Reject AI/CGI/junk clips always, and reject paintings/engravings/prints unless allow_artwork=True."""
     combined = " ".join(str(part or "") for part in texts if part)
-    return bool(_JUNK_OR_AI_PHOTO_RE.search(combined))
+    if _JUNK_OR_AI_PHOTO_RE.search(combined):
+        return True
+    if not allow_artwork and _HISTORICAL_ARTWORK_RE.search(combined):
+        return True
+    return False
+
+
+def _is_junk_or_ai_text(*texts: Any, allow_artwork: bool = False) -> bool:
+    return is_non_photo_or_artwork(*texts, allow_artwork=allow_artwork)
 
 
 def _parse_retry_after(header_value: Optional[str], attempt: int) -> float:
@@ -86,10 +225,11 @@ async def _get_json_with_retry(
     provider: MediaProvider,
     url: str,
     *,
-    params: dict[str, Any],
+    params: Optional[dict[str, Any]],
     sleep_fn: Callable[[float], Awaitable[None]],
     max_attempts: int = 3,
     secrets: tuple[str, ...] = (),
+    circuit_breaker: Optional[ProviderCircuitBreaker] = None,
 ) -> dict[str, Any]:
     last_error: Optional[str] = None
     headers = {"User-Agent": FOXET_USER_AGENT}
@@ -97,6 +237,8 @@ async def _get_json_with_retry(
     for attempt in range(max(1, max_attempts)):
         response: Optional[httpx.Response] = None
         async with semaphore:
+            if circuit_breaker is not None and circuit_breaker.is_paused(provider):
+                raise ProviderPausedError(provider)
             try:
                 response = await client.get(
                     url,
@@ -105,7 +247,15 @@ async def _get_json_with_retry(
                     follow_redirects=True,
                 )
             except httpx.HTTPError as exc:
-                last_error = f"{provider} network error: {_redact_secrets(str(exc), secrets)}"
+                safe_msg = _redact_secrets(str(exc), secrets)
+                if is_dns_or_connect_error(exc):
+                    if circuit_breaker is not None:
+                        circuit_breaker.record_connection_failure(
+                            provider,
+                            f"{provider} network error: {safe_msg}",
+                        )
+                    raise ProviderConnectionError(provider, f"{provider} network error: {safe_msg}") from exc
+                last_error = f"{provider} network error: {safe_msg}"
 
         if response is None:
             if attempt + 1 < max_attempts:
@@ -132,13 +282,19 @@ async def _get_json_with_retry(
     raise RuntimeError(last_error or f"{provider} search failed.")
 
 
-def normalize_openverse_results(payload: dict[str, Any]) -> list[MediaClip]:
-    """Normalize Openverse image results and reject non-commercial/unknown/AI/junk images."""
+def normalize_openverse_results(
+    payload: dict[str, Any],
+    *,
+    allow_artwork: bool = False,
+) -> list[MediaClip]:
+    """Normalize Openverse image results and reject non-commercial/AI/junk/artwork images."""
     clips: list[MediaClip] = []
     for item in payload.get("results") or []:
         provider_id = str(item.get("id") or "").strip()
         image_url = str(item.get("url") or "").strip()
         if not provider_id or not image_url:
+            continue
+        if _BAD_ASSET_URL_RE.search(urlparse(image_url).path):
             continue
 
         raw_license = str(item.get("license") or "").strip()
@@ -160,7 +316,14 @@ def normalize_openverse_results(payload: dict[str, Any]) -> list[MediaClip]:
 
         raw_title = str(item.get("title") or "").strip()
         category = str(item.get("category") or "").strip()
-        if _is_junk_or_ai_text(raw_title, category, " ".join(tags_list)):
+        creator_name = str(item.get("creator") or "Openverse Creator").strip() or "Openverse Creator"
+        if is_non_photo_or_artwork(
+            raw_title,
+            category,
+            creator_name,
+            " ".join(tags_list),
+            allow_artwork=allow_artwork,
+        ):
             continue
 
         width = int(item.get("width") or 1280)
@@ -168,7 +331,6 @@ def normalize_openverse_results(payload: dict[str, Any]) -> list[MediaClip]:
         if width <= 0 or height <= 0:
             continue
 
-        creator_name = str(item.get("creator") or "Openverse Creator").strip() or "Openverse Creator"
         creator_url = item.get("creator_url")
         source_url = str(
             item.get("foreign_landing_url")
@@ -215,6 +377,7 @@ def _extract_wikimedia_clip(
     provider_id: str,
     title_override: Optional[str] = None,
     source_url_override: Optional[str] = None,
+    allow_artwork: bool = False,
 ) -> Optional[MediaClip]:
     imageinfo_list = page.get("imageinfo") or []
     if not imageinfo_list:
@@ -227,7 +390,7 @@ def _extract_wikimedia_clip(
     full_url = str(info.get("url") or "").strip()
     thumb_candidate = str(info.get("thumburl") or "").strip()
     image_url = full_url or thumb_candidate
-    if not image_url:
+    if not image_url or _BAD_ASSET_URL_RE.search(urlparse(image_url).path):
         return None
 
     width = int(info.get("width") or info.get("thumbwidth") or 0)
@@ -265,7 +428,16 @@ def _extract_wikimedia_clip(
         or f"{provider} photo {provider_id}"
     )
     desc_text = _strip_html(str((meta.get("ImageDescription") or {}).get("value", "")))
-    if _is_junk_or_ai_text(clean_title, desc_text):
+    categories_text = _strip_html(str((meta.get("Categories") or {}).get("value", "")))
+    object_name = _strip_html(str((meta.get("ObjectName") or {}).get("value", "")))
+    if is_non_photo_or_artwork(
+        clean_title,
+        desc_text,
+        creator_name,
+        categories_text,
+        object_name,
+        allow_artwork=allow_artwork,
+    ):
         return None
 
     source_url = (
@@ -298,8 +470,12 @@ def _extract_wikimedia_clip(
     )
 
 
-def normalize_wikimedia_results(payload: dict[str, Any]) -> list[MediaClip]:
-    """Normalize Wikimedia Commons search results with strict commercial license verification."""
+def normalize_wikimedia_results(
+    payload: dict[str, Any],
+    *,
+    allow_artwork: bool = False,
+) -> list[MediaClip]:
+    """Normalize Wikimedia Commons search results with strict commercial license & artwork verification."""
     pages = (payload.get("query") or {}).get("pages") or {}
     page_iter = pages if isinstance(pages, list) else list(pages.values())
 
@@ -312,6 +488,7 @@ def normalize_wikimedia_results(payload: dict[str, Any]) -> list[MediaClip]:
             page,
             provider="wikimedia",
             provider_id=page_id,
+            allow_artwork=allow_artwork,
         )
         if clip is not None:
             clips.append(clip)
@@ -322,8 +499,9 @@ def normalize_nasa_results(
     payload: dict[str, Any],
     *,
     allow_event_photos: bool = False,
+    allow_artwork: bool = False,
 ) -> list[MediaClip]:
-    """Normalize NASA Image and Video Library image results while filtering PR/ceremony/AI clutter."""
+    """Normalize NASA Image and Video Library image results while filtering PR/ceremony/AI/artwork clutter."""
     items = (payload.get("collection") or {}).get("items") or []
     clips: list[MediaClip] = []
 
@@ -345,7 +523,7 @@ def normalize_nasa_results(
         full_text = f"{combined_notes} {keywords_str}"
         if _NASA_RESTRICTED_RE.search(combined_notes):
             continue
-        if _is_junk_or_ai_text(full_text):
+        if is_non_photo_or_artwork(full_text, allow_artwork=allow_artwork):
             continue
         if not allow_event_photos and _NASA_EVENT_PR_RE.search(full_text):
             continue
@@ -396,8 +574,28 @@ def normalize_nasa_results(
     return clips
 
 
-def normalize_smithsonian_results(payload: dict[str, Any]) -> list[MediaClip]:
-    """Normalize Smithsonian Open Access results, accepting only verified CC0 high-res images."""
+def _flatten_smithsonian_field(entries: Any) -> str:
+    if isinstance(entries, str):
+        return entries
+    if not isinstance(entries, list):
+        return ""
+    parts: list[str] = []
+    for entry in entries:
+        if isinstance(entry, str):
+            parts.append(entry)
+        elif isinstance(entry, dict):
+            val = entry.get("content") or entry.get("label") or ""
+            if val:
+                parts.append(str(val))
+    return " ".join(parts)
+
+
+def normalize_smithsonian_results(
+    payload: dict[str, Any],
+    *,
+    allow_artwork: bool = False,
+) -> list[MediaClip]:
+    """Normalize Smithsonian Open Access results, accepting only verified CC0 high-res photographs."""
     rows = (payload.get("response") or {}).get("rows") or []
     clips: list[MediaClip] = []
 
@@ -474,9 +672,6 @@ def normalize_smithsonian_results(payload: dict[str, Any]) -> list[MediaClip]:
             continue
 
         title = str(row.get("title") or "").strip() or f"Smithsonian object {row_id}"
-        if _is_junk_or_ai_text(title):
-            continue
-
         creator_name = "Smithsonian Institution"
         freetext = content.get("freetext") or {}
         names = freetext.get("name") or []
@@ -484,6 +679,25 @@ def normalize_smithsonian_results(payload: dict[str, Any]) -> list[MediaClip]:
             val = str(names[0].get("content") or "").strip()
             if val:
                 creator_name = val
+
+        indexed_structured = content.get("indexedStructured") or {}
+        extra_meta_text = " ".join(
+            part
+            for part in (
+                _flatten_smithsonian_field(indexed_structured.get("object_type")),
+                _flatten_smithsonian_field(freetext.get("objectType")),
+                _flatten_smithsonian_field(freetext.get("physicalDescription")),
+                _flatten_smithsonian_field(freetext.get("notes")),
+            )
+            if part
+        )
+        if is_non_photo_or_artwork(
+            title,
+            creator_name,
+            extra_meta_text,
+            allow_artwork=allow_artwork,
+        ):
+            continue
 
         source_url = str(
             dnr.get("record_link")
@@ -519,7 +733,11 @@ def normalize_smithsonian_results(payload: dict[str, Any]) -> list[MediaClip]:
     return clips
 
 
-def normalize_europeana_results(payload: dict[str, Any]) -> list[MediaClip]:
+def normalize_europeana_results(
+    payload: dict[str, Any],
+    *,
+    allow_artwork: bool = False,
+) -> list[MediaClip]:
     """Normalize Europeana open-reusable records and verify rights against commercial allow-list."""
     items = payload.get("items") or []
     clips: list[MediaClip] = []
@@ -564,15 +782,28 @@ def normalize_europeana_results(payload: dict[str, Any]) -> list[MediaClip]:
 
         raw_titles = item.get("title") or []
         title = str(raw_titles[0]).strip() if raw_titles else f"Europeana archive {item_id}"
-        if _is_junk_or_ai_text(title):
-            continue
-
         creators = item.get("dcCreator") or []
         creator_name = (
             str(creators[0]).strip()
             if creators
             else str((item.get("dataProvider") or ["Europeana Contributor"])[0]).strip()
         ) or "Europeana Contributor"
+        extra_meta = " ".join(
+            str(entry)
+            for field_name in ("dcDescription", "dcSubject", "dcType")
+            for entry in (
+                item.get(field_name)
+                if isinstance(item.get(field_name), list)
+                else ([item.get(field_name)] if item.get(field_name) else [])
+            )
+        )
+        if is_non_photo_or_artwork(
+            title,
+            creator_name,
+            extra_meta,
+            allow_artwork=allow_artwork,
+        ):
+            continue
 
         shown_at = item.get("edmIsShownAt") or []
         source_url = str(
@@ -620,6 +851,9 @@ async def search_openverse(
     sleep_fn: Callable[[float], Awaitable[None]],
     max_attempts: int = 3,
     video_format: VideoFormat = "16:9",
+    *,
+    allow_artwork: bool = False,
+    circuit_breaker: Optional[ProviderCircuitBreaker] = None,
 ) -> list[MediaClip]:
     payload = await _get_json_with_retry(
         client,
@@ -636,8 +870,9 @@ async def search_openverse(
         },
         sleep_fn=sleep_fn,
         max_attempts=max_attempts,
+        circuit_breaker=circuit_breaker,
     )
-    return normalize_openverse_results(payload)
+    return normalize_openverse_results(payload, allow_artwork=allow_artwork)
 
 
 async def search_wikimedia(
@@ -646,6 +881,9 @@ async def search_wikimedia(
     query: str,
     sleep_fn: Callable[[float], Awaitable[None]],
     max_attempts: int = 3,
+    *,
+    allow_artwork: bool = False,
+    circuit_breaker: Optional[ProviderCircuitBreaker] = None,
 ) -> list[MediaClip]:
     payload = await _get_json_with_retry(
         client,
@@ -665,8 +903,26 @@ async def search_wikimedia(
         },
         sleep_fn=sleep_fn,
         max_attempts=max_attempts,
+        circuit_breaker=circuit_breaker,
     )
-    return normalize_wikimedia_results(payload)
+    return normalize_wikimedia_results(payload, allow_artwork=allow_artwork)
+
+
+def _is_safe_wikipedia_rest_image(image_url: str, summary: dict[str, Any]) -> bool:
+    parsed = urlparse(image_url)
+    path_lower = parsed.path.lower()
+    if _BAD_ASSET_URL_RE.search(path_lower):
+        return False
+    # Fair-use / non-free local English Wikipedia images live under /wikipedia/en/ and must never be used.
+    if "/wikipedia/en/" in path_lower or "/nonfree/" in path_lower:
+        return False
+    combined = " ".join(
+        str(summary.get(k) or "")
+        for k in ("title", "description", "extract")
+    )
+    if _NASA_RESTRICTED_RE.search(combined):
+        return False
+    return True
 
 
 async def search_wikipedia(
@@ -675,7 +931,11 @@ async def search_wikipedia(
     query: str,
     sleep_fn: Callable[[float], Awaitable[None]],
     max_attempts: int = 3,
+    *,
+    allow_artwork: bool = False,
+    circuit_breaker: Optional[ProviderCircuitBreaker] = None,
 ) -> list[MediaClip]:
+    """Fetch canonical entity portraits/photos via Wikipedia pageimages API, with REST summary fallback."""
     page_payload = await _get_json_with_retry(
         client,
         semaphore,
@@ -694,9 +954,11 @@ async def search_wikipedia(
         },
         sleep_fn=sleep_fn,
         max_attempts=max_attempts,
+        circuit_breaker=circuit_breaker,
     )
     raw_pages = (page_payload.get("query") or {}).get("pages") or {}
     pages_list = raw_pages if isinstance(raw_pages, list) else list(raw_pages.values())
+    pages_list.sort(key=lambda item: int(item.get("index") or 999))
 
     file_to_page: dict[str, dict[str, Any]] = {}
     for page in pages_list:
@@ -704,56 +966,165 @@ async def search_wikipedia(
         if page_image:
             file_to_page[f"File:{page_image}"] = page
 
-    if not file_to_page:
-        return []
-
-    info_payload = await _get_json_with_retry(
-        client,
-        semaphore,
-        "wikipedia",
-        WIKIPEDIA_API_URL,
-        params={
-            "action": "query",
-            "titles": "|".join(file_to_page.keys()),
-            "prop": "imageinfo",
-            "iiprop": "url|size|extmetadata|mime",
-            "iiurlwidth": 1920,
-            "format": "json",
-        },
-        sleep_fn=sleep_fn,
-        max_attempts=max_attempts,
-    )
-    raw_info_pages = (info_payload.get("query") or {}).get("pages") or {}
-    info_list = raw_info_pages if isinstance(raw_info_pages, list) else list(raw_info_pages.values())
-
     clips: list[MediaClip] = []
-    for info_page in info_list:
-        file_title = str(info_page.get("title") or "").strip()
-        matched_article = file_to_page.get(file_title)
-        if matched_article is None:
-            normalized_key = file_title.replace(" ", "_")
-            for candidate_key, candidate_page in file_to_page.items():
-                if candidate_key.replace(" ", "_") == normalized_key:
-                    matched_article = candidate_page
-                    break
-
-        page_id = str(
-            (matched_article or {}).get("pageid")
-            or info_page.get("pageid")
-            or file_title
-        ).strip()
-        article_title = str((matched_article or {}).get("title") or file_title.removeprefix("File:")).strip()
-        article_url = str((matched_article or {}).get("fullurl") or "").strip() or None
-
-        clip = _extract_wikimedia_clip(
-            info_page,
-            provider="wikipedia",
-            provider_id=page_id,
-            title_override=article_title,
-            source_url_override=article_url,
+    if file_to_page:
+        info_payload = await _get_json_with_retry(
+            client,
+            semaphore,
+            "wikipedia",
+            WIKIPEDIA_API_URL,
+            params={
+                "action": "query",
+                "titles": "|".join(file_to_page.keys()),
+                "prop": "imageinfo",
+                "iiprop": "url|size|extmetadata|mime",
+                "iiurlwidth": 1920,
+                "format": "json",
+            },
+            sleep_fn=sleep_fn,
+            max_attempts=max_attempts,
+            circuit_breaker=circuit_breaker,
         )
-        if clip is not None:
-            clips.append(clip)
+        raw_info_pages = (info_payload.get("query") or {}).get("pages") or {}
+        info_list = raw_info_pages if isinstance(raw_info_pages, list) else list(raw_info_pages.values())
+
+        for info_page in info_list:
+            file_title = str(info_page.get("title") or "").strip()
+            matched_article = file_to_page.get(file_title)
+            if matched_article is None:
+                normalized_key = file_title.replace(" ", "_")
+                for candidate_key, candidate_page in file_to_page.items():
+                    if candidate_key.replace(" ", "_") == normalized_key:
+                        matched_article = candidate_page
+                        break
+
+            page_id = str(
+                (matched_article or {}).get("pageid")
+                or info_page.get("pageid")
+                or file_title
+            ).strip()
+            article_title = str((matched_article or {}).get("title") or file_title.removeprefix("File:")).strip()
+            article_url = str((matched_article or {}).get("fullurl") or "").strip() or None
+
+            clip = _extract_wikimedia_clip(
+                info_page,
+                provider="wikipedia",
+                provider_id=page_id,
+                title_override=article_title,
+                source_url_override=article_url,
+                allow_artwork=allow_artwork,
+            )
+            if clip is not None:
+                clips.append(clip)
+
+    if clips:
+        return clips
+
+    # Step 2: Wikipedia REST v1 summary fallback for named entities / portraits (e.g. "Carl Sagan", "Voyager 1").
+    candidate_titles: list[str] = [
+        str(p.get("title") or "").strip()
+        for p in pages_list
+        if str(p.get("title") or "").strip()
+    ][:3]
+
+    if not candidate_titles:
+        search_payload = await _get_json_with_retry(
+            client,
+            semaphore,
+            "wikipedia",
+            WIKIPEDIA_API_URL,
+            params={
+                "action": "query",
+                "list": "search",
+                "srsearch": query,
+                "srlimit": 3,
+                "format": "json",
+            },
+            sleep_fn=sleep_fn,
+            max_attempts=max_attempts,
+            circuit_breaker=circuit_breaker,
+        )
+        for item in (search_payload.get("query") or {}).get("search") or []:
+            if isinstance(item, dict) and str(item.get("title") or "").strip():
+                candidate_titles.append(str(item["title"]).strip())
+
+    # Deduplicate candidate titles preserving order.
+    unique_titles = list(dict.fromkeys(candidate_titles))[:3]
+    for title in unique_titles:
+        encoded_title = quote(title.replace(" ", "_"), safe="")
+        try:
+            summary = await _get_json_with_retry(
+                client,
+                semaphore,
+                "wikipedia",
+                f"{WIKIPEDIA_REST_SUMMARY_URL}/{encoded_title}",
+                params=None,
+                sleep_fn=sleep_fn,
+                max_attempts=min(max_attempts, 2),
+                circuit_breaker=circuit_breaker,
+            )
+        except (ProviderConnectionError, ProviderPausedError):
+            raise
+        except Exception:
+            continue
+
+        if str(summary.get("type") or "").lower() == "disambiguation":
+            continue
+
+        orig_img = summary.get("originalimage") if isinstance(summary.get("originalimage"), dict) else {}
+        thumb_img = summary.get("thumbnail") if isinstance(summary.get("thumbnail"), dict) else {}
+        chosen = orig_img if orig_img.get("source") else thumb_img
+        image_url = str(chosen.get("source") or "").strip()
+        if not image_url or not _is_safe_wikipedia_rest_image(image_url, summary):
+            continue
+
+        width = int(chosen.get("width") or 0)
+        height = int(chosen.get("height") or 0)
+        if width <= 0 or height <= 0:
+            continue
+
+        resolved_title = str(summary.get("title") or title).strip() or title
+        description = str(summary.get("description") or "").strip()
+        if is_non_photo_or_artwork(
+            resolved_title,
+            description,
+            image_url,
+            allow_artwork=allow_artwork,
+        ):
+            continue
+
+        thumb_url = str(thumb_img.get("source") or image_url).strip() or image_url
+        page_urls = (summary.get("content_urls") or {}).get("desktop") or {}
+        source_url = (
+            str(page_urls.get("page") or "").strip()
+            or f"https://en.wikipedia.org/wiki/{encoded_title}"
+        )
+        page_id = str(summary.get("pageid") or encoded_title).strip()
+        verified_license = normalize_commercial_license("CC-BY-SA 4.0") or "CC-BY-SA"
+
+        clips.append(
+            MediaClip(
+                id=f"wikipedia:rest_{page_id}",
+                provider="wikipedia",
+                provider_id=f"rest_{page_id}",
+                media_type="image",
+                title=f"{resolved_title} — {description}".strip(" —"),
+                image_url=image_url,
+                preview_url=thumb_url,
+                thumbnail_url=thumb_url,
+                width=width,
+                height=height,
+                aspect_ratio=round(width / height, 4),
+                match_score=0.5,
+                attribution=SourceAttribution(
+                    provider="wikipedia",
+                    creator_name="Wikimedia Commons contributor",
+                    creator_url=None,
+                    source_url=source_url,
+                    license=verified_license,
+                ),
+            )
+        )
 
     return clips
 
@@ -765,6 +1136,9 @@ async def search_nasa(
     sleep_fn: Callable[[float], Awaitable[None]],
     max_attempts: int = 3,
     spoken_line: str = "",
+    *,
+    allow_artwork: bool = False,
+    circuit_breaker: Optional[ProviderCircuitBreaker] = None,
 ) -> list[MediaClip]:
     cleaned = query.strip()
     if not cleaned or cleaned.lower() == "nasa":
@@ -783,8 +1157,13 @@ async def search_nasa(
         },
         sleep_fn=sleep_fn,
         max_attempts=max_attempts,
+        circuit_breaker=circuit_breaker,
     )
-    return normalize_nasa_results(payload, allow_event_photos=allow_events)
+    return normalize_nasa_results(
+        payload,
+        allow_event_photos=allow_events,
+        allow_artwork=allow_artwork,
+    )
 
 
 async def search_smithsonian(
@@ -794,6 +1173,9 @@ async def search_smithsonian(
     query: str,
     sleep_fn: Callable[[float], Awaitable[None]],
     max_attempts: int = 3,
+    *,
+    allow_artwork: bool = False,
+    circuit_breaker: Optional[ProviderCircuitBreaker] = None,
 ) -> list[MediaClip]:
     clean_key = (api_key or "").strip()
     if not clean_key or not query.strip():
@@ -812,8 +1194,9 @@ async def search_smithsonian(
         sleep_fn=sleep_fn,
         max_attempts=max_attempts,
         secrets=(clean_key,),
+        circuit_breaker=circuit_breaker,
     )
-    return normalize_smithsonian_results(payload)
+    return normalize_smithsonian_results(payload, allow_artwork=allow_artwork)
 
 
 async def search_europeana(
@@ -823,6 +1206,9 @@ async def search_europeana(
     query: str,
     sleep_fn: Callable[[float], Awaitable[None]],
     max_attempts: int = 3,
+    *,
+    allow_artwork: bool = False,
+    circuit_breaker: Optional[ProviderCircuitBreaker] = None,
 ) -> list[MediaClip]:
     clean_key = (api_key or "").strip()
     if not clean_key or not query.strip():
@@ -843,5 +1229,6 @@ async def search_europeana(
         sleep_fn=sleep_fn,
         max_attempts=max_attempts,
         secrets=(clean_key,),
+        circuit_breaker=circuit_breaker,
     )
-    return normalize_europeana_results(payload)
+    return normalize_europeana_results(payload, allow_artwork=allow_artwork)

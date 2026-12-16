@@ -954,6 +954,13 @@ async def test_story_lite_fix_gemini_vision_second_pass_and_empty_needs_review(
             )
         if request.url.host == "cdn.pixabay.com":
             return httpx.Response(200, content=b"\x89PNG\r\n\x1a\nfakepanda")
+        if request.url.host in {
+            "en.wikipedia.org",
+            "commons.wikimedia.org",
+            "api.openverse.org",
+            "images-api.nasa.gov",
+        }:
+            return httpx.Response(200, json={})
         raise AssertionError(f"Unexpected {request.url}")
 
     def fake_gemini_factory(_api_key: str):

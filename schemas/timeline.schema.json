@@ -357,6 +357,15 @@
           "title": "Visual Keywords",
           "type": "array"
         },
+        "preferred_media_type": {
+          "default": "video",
+          "enum": [
+            "video",
+            "real_photo"
+          ],
+          "title": "Preferred Media Type",
+          "type": "string"
+        },
         "prefers_real_photo": {
           "default": false,
           "title": "Prefers Real Photo",

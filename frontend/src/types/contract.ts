@@ -12,6 +12,7 @@ export type MediaProvider =
   | "europeana"
   | "pexels";
 export type MediaType = "video" | "image";
+export type PreferredMediaType = "video" | "real_photo";
 export type VisualQuerySource = "gemini" | "fallback";
 export type StoryEngine = "gemini" | "local_fallback";
 export type VisualScoringMode = "gemini_vision" | "full" | "lite";
@@ -83,6 +84,7 @@ export interface Scene {
   fallback_query?: string | null;
   visual_query_source: VisualQuerySource;
   visual_keywords: string[];
+  preferred_media_type?: PreferredMediaType;
   prefers_real_photo: boolean;
   entity_focus: string | null;
   selected_clip: MediaClip | null;

@@ -17,6 +17,7 @@ from app.config import FOXET_USER_AGENT
 from app.models.timeline import MediaClip, VideoFormat, VisualScoringMode
 from app.services.llm_router import LLMRouterSession, VisionImageInput
 from app.services.pacing import PacedScene
+from app.services.photo_providers import is_non_photo_or_artwork, scene_requests_artwork
 from app.services.story import GENERIC_VAGUE_WORDS, STOPWORDS, SceneVisualPlan
 
 TARGET_ASPECT_RATIOS: dict[VideoFormat, float] = {
@@ -26,8 +27,9 @@ TARGET_ASPECT_RATIOS: dict[VideoFormat, float] = {
 }
 
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9]+")
-_OFF_THEME_ANIMAL_RE = re.compile(
-    r"\b(?:panda|dog|puppy|cat|kitten|massage|spa|salon|office\s+meeting|lego|cartoon|meme)\b",
+_OFF_THEME_MISMATCH_RE = re.compile(
+    r"\b(?:panda|dog|puppy|cat|kitten|massage|spa|salon|office\s+meeting|lego|cartoon|meme|"
+    r"flowers?|bouquets?|tulips?|dais(?:y|ies)|daffodils?|hibiscus|sunflowers?|blossoms?|petals?)\b",
     re.IGNORECASE,
 )
 
@@ -198,7 +200,8 @@ def compute_lite_match_score(
     primary_query_tokens = _tokens(f"{plan.visual_query} {plan.entity_focus or ''}")
     context_tokens = _tokens(" ".join([*plan.visual_keywords, spoken_line]))
     theme_tokens = _tokens(story_theme or "")
-    clip_tokens = _tokens(_clip_searchable_text(clip))
+    searchable_text = _clip_searchable_text(clip)
+    clip_tokens = _tokens(searchable_text)
 
     clip_set = set(clip_tokens)
     query_set = set(primary_query_tokens)
@@ -236,10 +239,15 @@ def compute_lite_match_score(
     else:
         relevance_score = 0.15
 
+    # Reject artwork/engravings/paintings unless scene or story theme explicitly requests art.
+    allow_artwork = scene_requests_artwork(spoken_line, story_theme, plan.visual_query)
+    if not allow_artwork and is_non_photo_or_artwork(searchable_text, allow_artwork=False):
+        relevance_score = min(relevance_score, 0.05)
+
     # Extra off-theme penalty if clip carries obvious misleading stock words absent from spoken line & theme.
-    clip_text_lower = _clip_searchable_text(clip).lower()
+    clip_text_lower = searchable_text.lower()
     expected_text_lower = f"{plan.visual_query} {story_theme or ''} {spoken_line}".lower()
-    if _OFF_THEME_ANIMAL_RE.search(clip_text_lower) and not _OFF_THEME_ANIMAL_RE.search(expected_text_lower):
+    if _OFF_THEME_MISMATCH_RE.search(clip_text_lower) and not _OFF_THEME_MISMATCH_RE.search(expected_text_lower):
         relevance_score = min(relevance_score, 0.05)
 
     base = (
@@ -249,10 +257,15 @@ def compute_lite_match_score(
         + 0.76 * relevance_score
     )
 
-    if plan.prefers_real_photo and clip.media_type == "image":
-        base += 0.06
-    elif plan.prefers_real_photo and clip.media_type == "video":
-        base -= 0.08
+    # Accuracy-locked media-type preference: only reward preferred media type when topic relevance >= 0.35.
+    if plan.preferred_media_type == "real_photo":
+        if clip.media_type == "image" and relevance_score >= 0.35:
+            base += 0.06
+        elif clip.media_type == "video":
+            base -= 0.08
+    else:
+        if clip.media_type == "video" and relevance_score >= 0.35:
+            base += 0.05
 
     return round(min(1.0, max(0.0, base)), 4)
 
@@ -353,6 +366,11 @@ class VisualJudge:
         for scene in scenes:
             plan = visual_plans[scene.id]
             candidates = pools_by_scene_id.get(scene.id, [])
+            allow_artwork = scene_requests_artwork(
+                scene.spoken_line,
+                story_theme,
+                plan.visual_query,
+            )
             lite_scored: list[tuple[MediaClip, float]] = [
                 (
                     clip,
@@ -399,17 +417,28 @@ class VisualJudge:
                     )
 
                 if images:
+                    artwork_clause = (
+                        ""
+                        if allow_artwork
+                        else (
+                            "paintings, vintage engravings, etchings, lithographs, woodcuts, oil/watercolor artworks, "
+                            "drawings, sketches, statues, sculptures, or historical museum prints, "
+                        )
+                    )
                     vision_prompt = (
                         "Evaluate how well each attached candidate thumbnail visually fits this video scene.\n"
                         f"Story theme: {story_theme or 'general documentary'}\n"
+                        f"Preferred media type: {plan.preferred_media_type}\n"
                         f"Spoken line: {scene.spoken_line}\n"
                         f"Target visual query: {plan.entity_focus or plan.visual_query}\n\n"
                         "Candidates attached in order (1-indexed):\n"
                         + "\n".join(descriptions)
-                        + "\n\nReject and mark is_relevant=false (visual_score <= 0.15) if any thumbnail shows: "
-                        "AI-generated artifacts/CGI illustrations, obvious stock watermarks, blurry footage, toys/LEGOs/cartoons, "
-                        "indoor office conferences when nature/history/space is needed, or off-theme literal homographs "
-                        "(e.g. a panda bear for 'giant planets', or a human back for 'back in time').\n"
+                        + "\n\nHard-reject and mark is_relevant=false (visual_score <= 0.15) if any thumbnail shows: "
+                        + artwork_clause
+                        + "AI-generated artifacts/CGI illustrations, obvious stock watermarks, blurry footage, "
+                        "toys/LEGOs/cartoons, indoor conference rooms/podium speeches/award ceremony crowds when outdoors/space/science/action is needed, "
+                        "completely off-theme nature/flower closeups (such as macro flowers, petals, or blossoms matched via generic tags like 'camera' or 'sunlight') whenever they clash with story_theme, "
+                        "or off-theme literal homographs (e.g. a panda bear for 'giant planets', or a human back for 'back in time').\n"
                         "Return JSON: {\"candidates\": [{\"index\": 1, \"visual_score\": 0.0-1.0, \"is_relevant\": true/false, \"reject_reason\": null or string}]}"
                     )
                     try:

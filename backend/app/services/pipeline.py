@@ -319,6 +319,7 @@ class JobManager:
                         fallback_query=plan.fallback_query or None,
                         visual_query_source=plan.source,
                         visual_keywords=plan.visual_keywords,
+                        preferred_media_type=plan.preferred_media_type,
                         prefers_real_photo=plan.prefers_real_photo,
                         entity_focus=plan.entity_focus,
                         selected_clip=selected,

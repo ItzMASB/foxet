@@ -1,4 +1,4 @@
-"""Contiguous clause-aware word-to-scene pacing engine."""
+"""Strict sentence-boundary and clause-aware word-to-scene pacing engine."""
 
 from __future__ import annotations
 
@@ -29,6 +29,13 @@ PUNCHY_HOOK_WINDOW_SEC = 30.0
 
 SENTENCE_END_PUNCT = (".", "!", "?", "...")
 CLAUSE_PUNCT = (",", ";", ":", "—", "-")
+
+_ABBREVIATIONS: frozenset[str] = frozenset(
+    {
+        "dr.", "mr.", "mrs.", "ms.", "prof.", "sr.", "jr.", "st.", "vs.", "etc.",
+        "no.", "vol.", "u.s.", "u.k.", "e.g.", "i.e.", "a.m.", "p.m.",
+    }
+)
 
 # Words that should never end a scene mid-phrase without punctuation or a noticeable pause,
 # preventing modifiers like "tiny" / "giant" or articles from splitting away from their nouns.
@@ -77,6 +84,14 @@ class PacedScene:
     words: list[TimedWord]
 
 
+@dataclass(frozen=True)
+class _SentenceUnit:
+    start_sec: float
+    end_sec: float
+    words: list[TimedWord]
+    is_whole_sentence: bool
+
+
 def _scale_profile(profile: PaceProfile, factor: float) -> PaceProfile:
     return PaceProfile(
         min_sec=round(max(0.8, profile.min_sec * factor), 3),
@@ -108,40 +123,169 @@ def _profile_for_scene_start(
 
 
 def _clean_word_token(raw_word: str) -> str:
-    return raw_word.strip().lower().strip(".,!?;:\"'()[]{}")
+    return raw_word.strip().lower().strip(".,!?;:\"'”’()[]{}")
 
 
-def _should_cut_after_word(
-    word: TimedWord,
-    next_word: TimedWord,
-    elapsed_sec: float,
-    word_count: int,
-    profile: PaceProfile,
-) -> bool:
-    stripped = word.word.rstrip()
-    gap = next_word.start_sec - word.end_sec
-    has_sentence_punct = stripped.endswith(SENTENCE_END_PUNCT)
+def _is_sentence_end_word(raw_word: str) -> bool:
+    stripped = raw_word.strip().rstrip("\"'”’)]")
+    if not stripped:
+        return False
+    if stripped.lower() in _ABBREVIATIONS:
+        return False
+    return stripped.endswith(SENTENCE_END_PUNCT)
+
+
+def _midpoint(word: TimedWord, next_word: TimedWord) -> float:
+    if next_word.start_sec >= word.end_sec:
+        return round((word.end_sec + next_word.start_sec) / 2.0, 3)
+    return round(word.end_sec, 3)
+
+
+def _split_into_sentences(
+    words: list[TimedWord],
+    total_duration: float,
+) -> list[tuple[float, float, list[TimedWord]]]:
+    """Segment word stream strictly at sentence-ending punctuation (., !, ?)."""
+    sentences: list[tuple[float, float, list[TimedWord]]] = []
+    curr_words: list[TimedWord] = []
+    sent_start = 0.0
+
+    for idx, word in enumerate(words):
+        curr_words.append(word)
+        is_last = idx == len(words) - 1
+        if is_last:
+            sentences.append((sent_start, total_duration, curr_words))
+            break
+
+        next_word = words[idx + 1]
+        if _is_sentence_end_word(word.word):
+            boundary = max(sent_start + 0.05, min(_midpoint(word, next_word), total_duration - 0.05))
+            boundary = round(boundary, 3)
+            sentences.append((sent_start, boundary, curr_words))
+            curr_words = []
+            sent_start = boundary
+
+    return sentences
+
+
+def _score_internal_split(
+    sent_words: list[TimedWord],
+    idx: int,
+    seg_start: float,
+    seg_end: float,
+    ideal_dur: float,
+    min_piece_dur: float,
+) -> float:
+    """Lower cost = cleaner internal clause split without leaving dangling modifiers or tiny fragments."""
+    word = sent_words[idx]
+    next_word = sent_words[idx + 1]
+    boundary = _midpoint(word, next_word)
+    left_dur = boundary - seg_start
+    right_dur = seg_end - boundary
+
+    if left_dur < min_piece_dur or right_dur < min_piece_dur:
+        return float("inf")
+
+    stripped = word.word.strip().rstrip("\"'”’)]")
+    gap = max(0.0, next_word.start_sec - word.end_sec)
     has_clause_punct = stripped.endswith(CLAUSE_PUNCT)
-    is_dangling_modifier = (
-        not has_sentence_punct
-        and not has_clause_punct
+    is_dangling = (
+        not has_clause_punct
         and gap < 0.45
         and _clean_word_token(stripped) in _NON_BREAKING_TRAILING_WORDS
     )
 
-    if elapsed_sec >= profile.max_sec + 1.5:
-        return True
-    if has_sentence_punct and elapsed_sec >= profile.min_sec:
-        return True
-    if (has_clause_punct or gap >= 0.35) and elapsed_sec >= profile.target_sec * 0.78:
-        return True
-    if is_dangling_modifier:
-        return False
-    if elapsed_sec >= profile.max_sec:
-        return True
-    if elapsed_sec >= profile.target_sec and (gap >= 0.12 or word_count >= 3):
-        return True
-    return False
+    cost = abs(left_dur - ideal_dur) * 1.4
+    if has_clause_punct:
+        cost -= 2.2
+    elif gap >= 0.35:
+        cost -= 1.4
+    elif gap >= 0.15:
+        cost -= 0.5
+
+    if is_dangling:
+        cost += 6.0
+
+    return cost
+
+
+def _split_sentence_words(
+    sent_words: list[TimedWord],
+    sent_start: float,
+    sent_end: float,
+    profile: PaceProfile,
+) -> list[_SentenceUnit]:
+    """Split a long single sentence cleanly along internal clauses without crossing sentence boundaries."""
+    sent_dur = sent_end - sent_start
+    has_internal_clause_break = any(
+        w.word.strip().rstrip("\"'”’)]").endswith(CLAUSE_PUNCT)
+        or (sent_words[i + 1].start_sec - w.end_sec) >= 0.30
+        for i, w in enumerate(sent_words[:-1])
+    )
+
+    if len(sent_words) <= 2:
+        return [_SentenceUnit(sent_start, sent_end, sent_words, is_whole_sentence=True)]
+
+    needs_split = sent_dur > profile.max_sec or (
+        has_internal_clause_break and sent_dur > profile.target_sec * 1.05
+    )
+    if not needs_split:
+        return [_SentenceUnit(sent_start, sent_end, sent_words, is_whole_sentence=True)]
+
+    min_piece_dur = max(0.85, profile.min_sec * 0.65)
+    pieces: list[tuple[float, float, list[TimedWord]]] = []
+    cursor_idx = 0
+    seg_start = sent_start
+
+    while cursor_idx < len(sent_words):
+        rem_words = sent_words[cursor_idx:]
+        rem_dur = sent_end - seg_start
+        still_needs_split = rem_dur > profile.max_sec or (
+            rem_dur > profile.target_sec * 1.05
+            and any(
+                w.word.strip().rstrip("\"'”’)]").endswith(CLAUSE_PUNCT)
+                or (rem_words[i + 1].start_sec - w.end_sec) >= 0.30
+                for i, w in enumerate(rem_words[:-1])
+            )
+        )
+        if not still_needs_split or len(rem_words) <= 2:
+            pieces.append((seg_start, sent_end, rem_words))
+            break
+
+        target_splits = max(2, round(rem_dur / max(profile.target_sec, 0.8)))
+        ideal_dur = min(profile.max_sec * 0.9, rem_dur / target_splits)
+
+        best_local_idx: Optional[int] = None
+        best_cost = float("inf")
+        for local_idx in range(len(rem_words) - 1):
+            cost = _score_internal_split(
+                rem_words,
+                local_idx,
+                seg_start,
+                sent_end,
+                ideal_dur,
+                min_piece_dur,
+            )
+            if cost < best_cost:
+                best_cost = cost
+                best_local_idx = local_idx
+
+        if best_local_idx is None or best_cost == float("inf"):
+            pieces.append((seg_start, sent_end, rem_words))
+            break
+
+        split_word = rem_words[best_local_idx]
+        next_word = rem_words[best_local_idx + 1]
+        boundary = round(max(seg_start + 0.05, min(_midpoint(split_word, next_word), sent_end - 0.05)), 3)
+        pieces.append((seg_start, boundary, rem_words[: best_local_idx + 1]))
+        cursor_idx += best_local_idx + 1
+        seg_start = boundary
+
+    is_whole = len(pieces) == 1
+    return [
+        _SentenceUnit(start_sec=s, end_sec=e, words=w, is_whole_sentence=is_whole)
+        for s, e, w in pieces
+    ]
 
 
 def pace_words_into_scenes(
@@ -151,7 +295,7 @@ def pace_words_into_scenes(
     *,
     pacing_sections: Optional[PacingSections] = None,
 ) -> list[PacedScene]:
-    """Group word timestamps into contiguous clause-aware scenes covering [0.0, duration_sec]."""
+    """Group word timestamps into contiguous sentence-aligned scenes covering [0.0, duration_sec]."""
     total_duration = round(max(duration_sec, words[-1].end_sec if words else 0.0, 0.1), 3)
 
     if not words:
@@ -169,51 +313,67 @@ def pace_words_into_scenes(
             )
         ]
 
-    raw_groups: list[tuple[float, float, bool, list[TimedWord]]] = []
-    current_words: list[TimedWord] = []
-    scene_start = 0.0
-    profile, is_hook = _profile_for_scene_start(0.0, settings, pacing_sections)
+    # Step 1: Segment strictly by sentence boundaries (., !, ?).
+    sentence_spans = _split_into_sentences(words, total_duration)
 
-    for idx, word in enumerate(words):
-        current_words.append(word)
-        elapsed_sec = word.end_sec - scene_start
-        is_last = idx == len(words) - 1
+    # Step 2: Internally split any long sentences along clause boundaries without crossing sentence ends.
+    units: list[_SentenceUnit] = []
+    for sent_start, sent_end, sent_words in sentence_spans:
+        profile, _ = _profile_for_scene_start(sent_start, settings, pacing_sections)
+        units.extend(_split_sentence_words(sent_words, sent_start, sent_end, profile))
 
-        if is_last:
-            raw_groups.append((scene_start, total_duration, is_hook, current_words))
-            break
+    # Step 3: Merge only consecutive intact short sentences when allowed (never merge split sentence tails).
+    merged_groups: list[tuple[float, float, bool, list[TimedWord], bool]] = []
+    for unit in units:
+        profile, is_hook = _profile_for_scene_start(unit.start_sec, settings, pacing_sections)
+        unit_dur = unit.end_sec - unit.start_sec
 
-        next_word = words[idx + 1]
-        if _should_cut_after_word(word, next_word, elapsed_sec, len(current_words), profile):
-            if next_word.start_sec >= word.end_sec:
-                midpoint = (word.end_sec + next_word.start_sec) / 2.0
-            else:
-                midpoint = word.end_sec
-            boundary = round(max(scene_start + 0.05, min(midpoint, total_duration - 0.05)), 3)
-            if boundary < total_duration - 0.05:
-                raw_groups.append((scene_start, boundary, is_hook, current_words))
-                current_words = []
-                scene_start = boundary
-                profile, is_hook = _profile_for_scene_start(
-                    scene_start, settings, pacing_sections
-                )
+        if not merged_groups:
+            merged_groups.append(
+                (unit.start_sec, unit.end_sec, is_hook, list(unit.words), unit.is_whole_sentence)
+            )
+            continue
 
-    # Merge a tiny trailing fragment (< 0.8s) into the preceding scene when multiple scenes exist.
-    if len(raw_groups) >= 2:
-        last_start, last_end, _, last_words = raw_groups[-1]
-        if (last_end - last_start) < 0.8:
-            prev_start, _, prev_hook, prev_words = raw_groups[-2]
-            prev_profile, _ = _profile_for_scene_start(prev_start, settings, pacing_sections)
-            if (last_end - prev_start) <= prev_profile.max_sec + 1.5:
-                raw_groups[-2] = (prev_start, last_end, prev_hook, prev_words + last_words)
-                raw_groups.pop()
+        prev_start, prev_end, prev_hook, prev_words, prev_whole = merged_groups[-1]
+        prev_dur = prev_end - prev_start
+        prev_profile, _ = _profile_for_scene_start(prev_start, settings, pacing_sections)
+        combined_dur = unit.end_sec - prev_start
+        pause_between = max(0.0, unit.words[0].start_sec - prev_words[-1].end_sec)
+
+        both_whole = prev_whole and unit.is_whole_sentence
+        is_tiny_fragment = unit_dur < 0.8 or prev_dur < 0.85
+        relaxed_merge = (
+            prev_profile.min_sec >= 5.0
+            and prev_dur < 3.05
+            and unit_dur < 3.05
+            and len(prev_words) <= 7
+            and len(unit.words) <= 7
+            and combined_dur <= prev_profile.max_sec
+            and pause_between < 0.5
+        )
+
+        if both_whole and (
+            (is_tiny_fragment and combined_dur <= prev_profile.max_sec + 1.5)
+            or relaxed_merge
+        ):
+            merged_groups[-1] = (
+                prev_start,
+                unit.end_sec,
+                prev_hook,
+                prev_words + unit.words,
+                True,
+            )
+        else:
+            merged_groups.append(
+                (unit.start_sec, unit.end_sec, is_hook, list(unit.words), unit.is_whole_sentence)
+            )
 
     # Enforce strict end-to-end contiguity and clean rounding.
     paced_scenes: list[PacedScene] = []
     cursor = 0.0
-    for idx, (_, raw_end, group_hook, group_words) in enumerate(raw_groups):
+    for idx, (_, raw_end, group_hook, group_words, _whole) in enumerate(merged_groups):
         start_sec = round(cursor, 3)
-        if idx == len(raw_groups) - 1:
+        if idx == len(merged_groups) - 1:
             end_sec = round(max(total_duration, start_sec + 0.05), 3)
         else:
             end_sec = round(max(raw_end, start_sec + 0.05), 3)
