@@ -107,22 +107,33 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
             Write-Warning "TAURI_SIGNING_PRIVATE_KEY is not set; building unsigned NSIS installer without updater .sig artifacts."
             $noSignConfig = Join-Path $env:RUNNER_TEMP "tauri-nosign.json"
-            Set-Content -Path $noSignConfig -Value '{"bundle":{"createUpdaterArtifacts":false}}' -Encoding utf8
+            Set-Content -Path $noSignConfig -Value '{"bundle":{"createUpdaterArtifacts":false}}' -Encoding utf8NoBOM
             $extraArgs = @("--config", $noSignConfig)
           }
           npx --yes @tauri-apps/cli@^2 build --bundles nsis @extraArgs
+          if ($LASTEXITCODE -ne 0) {
+            throw "Tauri build failed with exit code $LASTEXITCODE"
+          }
 
       - name: Generate latest.json updater manifest
         id: manifest
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: |
           $nsisDir = "src-tauri/target/release/bundle/nsis"
-          $installer = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" | Select-Object -First 1
+          $installer = Get-ChildItem -Path $nsisDir -File | Where-Object { $_.Name -like "*-setup.exe" } | Select-Object -First 1
           if (-not $installer) {
             throw "NSIS installer executable was not produced in $nsisDir."
           }
-          $sigFile = Get-ChildItem -Path $nsisDir -Filter "*.sig" | Select-Object -First 1
-          $releaseDir = "$env:RUNNER_TEMP/release-assets"
+          $expectedSigPath = "$($installer.FullName).sig"
+          $sigFile = if (Test-Path $expectedSigPath) {
+            Get-Item $expectedSigPath
+          } else {
+            Get-ChildItem -Path $nsisDir -File -Filter "*.sig" | Select-Object -First 1
+          }
+          $releaseDir = Join-Path $env:RUNNER_TEMP "release-assets"
           New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
+          Get-ChildItem -Path $releaseDir -Force | Remove-Item -Recurse -Force
           Copy-Item $installer.FullName -Destination $releaseDir -Force
 
           if ($sigFile) {
@@ -137,23 +148,28 @@ jobs:
             $signature = (Get-Content $sigFile.FullName -Raw).Trim()
             $encodedInstallerName = [uri]::EscapeDataString($installer.Name)
             $downloadUrl = "https://github.com/$($env:GITHUB_REPOSITORY)/releases/download/$tag/$encodedInstallerName"
+            $platformEntry = @{
+              signature = $signature
+              url       = $downloadUrl
+            }
             $manifest = @{
               version   = $version
               notes     = "Foxet $tag desktop release"
               pub_date  = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
               platforms = @{
-                "windows-x86_64" = @{
-                  signature = $signature
-                  url       = $downloadUrl
-                }
+                "windows-x86_64"      = $platformEntry
+                "windows-x86_64-nsis" = $platformEntry
               }
             } | ConvertTo-Json -Depth 5
             $manifestPath = Join-Path $releaseDir "latest.json"
-            Set-Content -Path $manifestPath -Value $manifest -Encoding utf8
+            Set-Content -Path $manifestPath -Value $manifest -Encoding utf8NoBOM
             Write-Host "Generated updater manifest latest.json pointing to $downloadUrl"
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            throw "TAURI_SIGNING_PRIVATE_KEY is configured, but no updater .sig file was generated in $nsisDir."
           } else {
             Write-Warning "No .sig updater signature found; skipping latest.json generation."
           }
+          Get-ChildItem -Path $releaseDir -File | Select-Object Name, Length
 
       - name: Upload installer build artifacts
         uses: actions/upload-artifact@v4
@@ -163,7 +179,10 @@ jobs:
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
-          files: ${{ runner.temp }}/release-assets/*
+          working_directory: ${{ runner.temp }}/release-assets
+          files: "*"
+          overwrite_files: true
+          fail_on_unmatched_files: true
           generate_release_notes: true
