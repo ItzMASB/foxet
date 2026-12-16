@@ -85,6 +85,9 @@ _DNS_CONNECT_MARKERS: tuple[str, ...] = (
     "connecterror",
     "network is unreachable",
     "no route to host",
+    "connection reset",
+    "10054",
+    "forcibly closed",
 )
 
 
@@ -106,7 +109,7 @@ class ProviderPausedError(RuntimeError):
 
 
 def is_dns_or_connect_error(exc: BaseException) -> bool:
-    """Return True when exc represents a DNS lookup or socket connection failure."""
+    """Return True when exc represents a DNS lookup, TCP reset, or socket connection failure."""
     seen: set[int] = set()
     curr: Optional[BaseException] = exc
     while curr is not None and id(curr) not in seen:
@@ -123,6 +126,11 @@ def is_dns_or_connect_error(exc: BaseException) -> bool:
         ):
             return True
         msg = str(curr).lower()
+        if isinstance(curr, (httpx.ReadError, httpx.RemoteProtocolError)):
+            if any(marker in msg for marker in _DNS_CONNECT_MARKERS) or isinstance(
+                curr.__cause__, ConnectionResetError
+            ):
+                return True
         if any(marker in msg for marker in _DNS_CONNECT_MARKERS):
             return True
         curr = curr.__cause__ or curr.__context__
@@ -238,7 +246,10 @@ async def _get_json_with_retry(
     circuit_breaker: Optional[ProviderCircuitBreaker] = None,
 ) -> dict[str, Any]:
     last_error: Optional[str] = None
-    headers = {"User-Agent": FOXET_USER_AGENT}
+    headers = {
+        "User-Agent": FOXET_USER_AGENT,
+        "Api-User-Agent": FOXET_USER_AGENT,
+    }
 
     for attempt in range(max(1, max_attempts)):
         response: Optional[httpx.Response] = None
@@ -941,30 +952,36 @@ async def search_wikipedia(
     allow_artwork: bool = False,
     circuit_breaker: Optional[ProviderCircuitBreaker] = None,
 ) -> list[MediaClip]:
-    """Fetch canonical entity portraits/photos via Wikipedia pageimages API, with REST summary fallback."""
-    page_payload = await _get_json_with_retry(
-        client,
-        semaphore,
-        "wikipedia",
-        WIKIPEDIA_API_URL,
-        params={
-            "action": "query",
-            "generator": "search",
-            "gsrsearch": query,
-            "gsrlimit": 5,
-            "prop": "pageimages|info",
-            "piprop": "original|thumbnail|name",
-            "pithumbsize": 1920,
-            "inprop": "url",
-            "format": "json",
-        },
-        sleep_fn=sleep_fn,
-        max_attempts=max_attempts,
-        circuit_breaker=circuit_breaker,
-    )
-    raw_pages = (page_payload.get("query") or {}).get("pages") or {}
-    pages_list = raw_pages if isinstance(raw_pages, list) else list(raw_pages.values())
-    pages_list.sort(key=lambda item: int(item.get("index") or 999))
+    """Fetch canonical entity portraits/photos via Wikipedia pageimages API, with direct REST summary fallback."""
+    pages_list: list[dict[str, Any]] = []
+    try:
+        page_payload = await _get_json_with_retry(
+            client,
+            semaphore,
+            "wikipedia",
+            WIKIPEDIA_API_URL,
+            params={
+                "action": "query",
+                "generator": "search",
+                "gsrsearch": query,
+                "gsrlimit": 5,
+                "prop": "pageimages|info",
+                "piprop": "original|thumbnail|name",
+                "pithumbsize": 1920,
+                "inprop": "url",
+                "format": "json",
+            },
+            sleep_fn=sleep_fn,
+            max_attempts=max_attempts,
+            circuit_breaker=circuit_breaker,
+        )
+        raw_pages = (page_payload.get("query") or {}).get("pages") or {}
+        pages_list = raw_pages if isinstance(raw_pages, list) else list(raw_pages.values())
+        pages_list.sort(key=lambda item: int(item.get("index") or 999))
+    except (ProviderConnectionError, ProviderPausedError):
+        raise
+    except Exception:
+        pages_list = []
 
     file_to_page: dict[str, dict[str, Any]] = {}
     for page in pages_list:
@@ -974,54 +991,59 @@ async def search_wikipedia(
 
     clips: list[MediaClip] = []
     if file_to_page:
-        info_payload = await _get_json_with_retry(
-            client,
-            semaphore,
-            "wikipedia",
-            WIKIPEDIA_API_URL,
-            params={
-                "action": "query",
-                "titles": "|".join(file_to_page.keys()),
-                "prop": "imageinfo",
-                "iiprop": "url|size|extmetadata|mime",
-                "iiurlwidth": 1920,
-                "format": "json",
-            },
-            sleep_fn=sleep_fn,
-            max_attempts=max_attempts,
-            circuit_breaker=circuit_breaker,
-        )
-        raw_info_pages = (info_payload.get("query") or {}).get("pages") or {}
-        info_list = raw_info_pages if isinstance(raw_info_pages, list) else list(raw_info_pages.values())
-
-        for info_page in info_list:
-            file_title = str(info_page.get("title") or "").strip()
-            matched_article = file_to_page.get(file_title)
-            if matched_article is None:
-                normalized_key = file_title.replace(" ", "_")
-                for candidate_key, candidate_page in file_to_page.items():
-                    if candidate_key.replace(" ", "_") == normalized_key:
-                        matched_article = candidate_page
-                        break
-
-            page_id = str(
-                (matched_article or {}).get("pageid")
-                or info_page.get("pageid")
-                or file_title
-            ).strip()
-            article_title = str((matched_article or {}).get("title") or file_title.removeprefix("File:")).strip()
-            article_url = str((matched_article or {}).get("fullurl") or "").strip() or None
-
-            clip = _extract_wikimedia_clip(
-                info_page,
-                provider="wikipedia",
-                provider_id=page_id,
-                title_override=article_title,
-                source_url_override=article_url,
-                allow_artwork=allow_artwork,
+        try:
+            info_payload = await _get_json_with_retry(
+                client,
+                semaphore,
+                "wikipedia",
+                WIKIPEDIA_API_URL,
+                params={
+                    "action": "query",
+                    "titles": "|".join(file_to_page.keys()),
+                    "prop": "imageinfo",
+                    "iiprop": "url|size|extmetadata|mime",
+                    "iiurlwidth": 1920,
+                    "format": "json",
+                },
+                sleep_fn=sleep_fn,
+                max_attempts=max_attempts,
+                circuit_breaker=circuit_breaker,
             )
-            if clip is not None:
-                clips.append(clip)
+            raw_info_pages = (info_payload.get("query") or {}).get("pages") or {}
+            info_list = raw_info_pages if isinstance(raw_info_pages, list) else list(raw_info_pages.values())
+
+            for info_page in info_list:
+                file_title = str(info_page.get("title") or "").strip()
+                matched_article = file_to_page.get(file_title)
+                if matched_article is None:
+                    normalized_key = file_title.replace(" ", "_")
+                    for candidate_key, candidate_page in file_to_page.items():
+                        if candidate_key.replace(" ", "_") == normalized_key:
+                            matched_article = candidate_page
+                            break
+
+                page_id = str(
+                    (matched_article or {}).get("pageid")
+                    or info_page.get("pageid")
+                    or file_title
+                ).strip()
+                article_title = str((matched_article or {}).get("title") or file_title.removeprefix("File:")).strip()
+                article_url = str((matched_article or {}).get("fullurl") or "").strip() or None
+
+                clip = _extract_wikimedia_clip(
+                    info_page,
+                    provider="wikipedia",
+                    provider_id=page_id,
+                    title_override=article_title,
+                    source_url_override=article_url,
+                    allow_artwork=allow_artwork,
+                )
+                if clip is not None:
+                    clips.append(clip)
+        except (ProviderConnectionError, ProviderPausedError):
+            raise
+        except Exception:
+            pass
 
     if clips:
         return clips
@@ -1034,25 +1056,33 @@ async def search_wikipedia(
     ][:3]
 
     if not candidate_titles:
-        search_payload = await _get_json_with_retry(
-            client,
-            semaphore,
-            "wikipedia",
-            WIKIPEDIA_API_URL,
-            params={
-                "action": "query",
-                "list": "search",
-                "srsearch": query,
-                "srlimit": 3,
-                "format": "json",
-            },
-            sleep_fn=sleep_fn,
-            max_attempts=max_attempts,
-            circuit_breaker=circuit_breaker,
-        )
-        for item in (search_payload.get("query") or {}).get("search") or []:
-            if isinstance(item, dict) and str(item.get("title") or "").strip():
-                candidate_titles.append(str(item["title"]).strip())
+        try:
+            search_payload = await _get_json_with_retry(
+                client,
+                semaphore,
+                "wikipedia",
+                WIKIPEDIA_API_URL,
+                params={
+                    "action": "query",
+                    "list": "search",
+                    "srsearch": query,
+                    "srlimit": 3,
+                    "format": "json",
+                },
+                sleep_fn=sleep_fn,
+                max_attempts=max_attempts,
+                circuit_breaker=circuit_breaker,
+            )
+            for item in (search_payload.get("query") or {}).get("search") or []:
+                if isinstance(item, dict) and str(item.get("title") or "").strip():
+                    candidate_titles.append(str(item["title"]).strip())
+        except (ProviderConnectionError, ProviderPausedError):
+            raise
+        except Exception:
+            pass
+
+    if not candidate_titles and query.strip():
+        candidate_titles = [query.strip()]
 
     # Deduplicate candidate titles preserving order.
     unique_titles = list(dict.fromkeys(candidate_titles))[:3]

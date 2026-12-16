@@ -28,7 +28,12 @@ from app.models.timeline import (
     VideoFormat,
     VisualScoringMode,
 )
-from app.services.coverr_provider import CoverrQuotaExceededError, search_coverr
+from app.services.coverr_provider import (
+    CoverrAuthError,
+    CoverrDisabledError,
+    CoverrQuotaExceededError,
+    search_coverr,
+)
 from app.services.http_client import create_ipv4_async_client, format_exception_message
 from app.services.licensing import normalize_commercial_license
 from app.services.llm_router import LLMRouterSession
@@ -138,7 +143,10 @@ def _clip_meets_quality_floor(
     if is_non_photo_or_artwork(clip.title or "", allow_artwork=allow_artwork):
         return False
     min_w, min_h = MIN_HD_RESOLUTION_BY_FORMAT[video_format]
-    if clip.width < min_w or clip.height < min_h:
+    if clip.provider == "wikipedia" and clip.media_type == "image":
+        if min(clip.width, clip.height) < 720 or max(clip.width, clip.height) < 960:
+            return False
+    elif clip.width < min_w or clip.height < min_h:
         return False
     if clip.media_type == "video" and clip.duration_sec is not None:
         if clip.duration_sec + 0.05 < scene_duration:
@@ -359,7 +367,10 @@ class MediaSearchService:
         circuit_breaker: Optional[ProviderCircuitBreaker] = None,
     ) -> dict[str, Any]:
         last_error: Optional[str] = None
-        merged_headers = {"User-Agent": FOXET_USER_AGENT}
+        merged_headers = {
+            "User-Agent": FOXET_USER_AGENT,
+            "Api-User-Agent": FOXET_USER_AGENT,
+        }
         if headers:
             merged_headers.update(headers)
 
@@ -484,6 +495,7 @@ class MediaSearchService:
             )
 
         disabled_providers: set[MediaProvider] = set()
+        auth_warned_providers: set[MediaProvider] = set()
         cooled_pixabay_slot_ids: set[str] = set()
         circuit_breaker = ProviderCircuitBreaker(max_connection_failures=2)
         providers_used: set[MediaProvider] = set()
@@ -685,12 +697,18 @@ class MediaSearchService:
             if tasks:
                 results = await asyncio.gather(*(coro for _, coro in tasks), return_exceptions=True)
                 for (provider, _), outcome in zip(tasks, results):
-                    if isinstance(outcome, CoverrQuotaExceededError):
+                    if isinstance(outcome, CoverrDisabledError):
+                        continue
+                    elif isinstance(outcome, (CoverrQuotaExceededError, CoverrAuthError)):
                         disabled_providers.add("coverr")
-                        warnings.append(str(outcome))
+                        if "coverr" not in auth_warned_providers:
+                            auth_warned_providers.add("coverr")
+                            warnings.append(str(outcome))
                     elif isinstance(outcome, ProviderAuthError):
                         disabled_providers.add(provider)
-                        warnings.append(str(outcome))
+                        if provider not in auth_warned_providers:
+                            auth_warned_providers.add(provider)
+                            warnings.append(str(outcome))
                     elif isinstance(outcome, ProviderPausedError):
                         continue
                     elif isinstance(outcome, ProviderConnectionError):
@@ -698,7 +716,11 @@ class MediaSearchService:
                         continue
                     elif isinstance(outcome, httpx.HTTPStatusError) and outcome.response.status_code in (401, 403):
                         disabled_providers.add(provider)
-                        warnings.append(f"{provider} rejected API key (HTTP {outcome.response.status_code}).")
+                        if provider not in auth_warned_providers:
+                            auth_warned_providers.add(provider)
+                            warnings.append(
+                                f"{provider} rejected API key (HTTP {outcome.response.status_code})."
+                            )
                     elif isinstance(outcome, Exception):
                         if is_dns_or_connect_error(outcome):
                             circuit_breaker.record_connection_failure(
@@ -1022,10 +1044,7 @@ class MediaSearchService:
         if self._http_client is not None:
             judged_pools = await _execute_searches(self._http_client)
         else:
-            async with create_ipv4_async_client(
-                timeout=20.0,
-                headers={"User-Agent": FOXET_USER_AGENT},
-            ) as managed_client:
+            async with create_ipv4_async_client(timeout=20.0) as managed_client:
                 judged_pools = await _execute_searches(managed_client)
 
         effective_mode = self._last_effective_scoring_mode

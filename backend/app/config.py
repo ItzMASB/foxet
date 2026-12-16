@@ -13,7 +13,7 @@ TIMELINE_SCHEMA_VERSION = "1.2.0"
 ALLOWED_BIND_HOST = "127.0.0.1"
 ALLOWED_TRUSTED_HOSTS: tuple[str, ...] = ("127.0.0.1", "localhost")
 DEFAULT_PORT = 8000
-FOXET_USER_AGENT = "Foxet/0.1.0 (https://github.com/ItzMASB/foxet; local desktop app)"
+FOXET_USER_AGENT = "Foxet/1.0 (https://github.com/ItzMASB/foxet)"
 
 DEFAULT_WHISPER_MODEL = "base"
 DEFAULT_WHISPER_DEVICE = "auto"

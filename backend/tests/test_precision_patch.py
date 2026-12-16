@@ -698,7 +698,7 @@ async def test_wikipedia_rest_portrait_fallback_and_dns_circuit_breaker() -> Non
     assert clips[0].media_type == "image"
     assert "Carl_Sagan_Planetary_Society.JPG" in (clips[0].image_url or "")
     assert clips[0].attribution.source_url == "https://en.wikipedia.org/wiki/Carl_Sagan"
-    assert all("Foxet/0.1.0" in ua for ua in seen_ua)
+    assert all("Foxet/1.0" in ua for ua in seen_ua)
 
     # DNS / ConnectError circuit-breaker test across 5 real_photo scenes:
     # Openverse fails with ConnectError("[Errno 11001] getaddrinfo failed"), pauses after 2 calls,

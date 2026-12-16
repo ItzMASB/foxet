@@ -18,6 +18,17 @@ def format_exception_message(exc: BaseException) -> str:
     return cls_name
 
 
+def build_default_headers(extra: Optional[dict[str, str]] = None) -> dict[str, str]:
+    """Build default HTTP headers carrying both User-Agent and Wikimedia Api-User-Agent."""
+    merged = {
+        "User-Agent": FOXET_USER_AGENT,
+        "Api-User-Agent": FOXET_USER_AGENT,
+    }
+    if extra:
+        merged.update(extra)
+    return merged
+
+
 def create_ipv4_async_client(
     *,
     timeout: float = 20.0,
@@ -25,9 +36,7 @@ def create_ipv4_async_client(
     follow_redirects: bool = True,
 ) -> httpx.AsyncClient:
     """Build an httpx.AsyncClient bound to IPv4 (0.0.0.0) to avoid stalled IPv6 routes."""
-    merged_headers = {"User-Agent": FOXET_USER_AGENT}
-    if headers:
-        merged_headers.update(headers)
+    merged_headers = build_default_headers(headers)
     transport = httpx.AsyncHTTPTransport(local_address="0.0.0.0")
     return httpx.AsyncClient(
         timeout=timeout,
@@ -44,9 +53,7 @@ def create_ipv4_sync_client(
     follow_redirects: bool = True,
 ) -> httpx.Client:
     """Build a synchronous httpx.Client bound to IPv4 (0.0.0.0)."""
-    merged_headers = {"User-Agent": FOXET_USER_AGENT}
-    if headers:
-        merged_headers.update(headers)
+    merged_headers = build_default_headers(headers)
     transport = httpx.HTTPTransport(local_address="0.0.0.0")
     return httpx.Client(
         timeout=timeout,

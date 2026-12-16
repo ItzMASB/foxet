@@ -1124,7 +1124,7 @@ async def test_real_ffmpeg_pillow_rgba_webp_cmyk_odd_zoompan_and_wikimedia_ua_re
     assert outcome.real_clip_rendered is True
     assert outcome.used_black_filler is False
     assert outcome.used_clip == wiki_clip
-    assert any("Foxet/0.1.0" in ua for ua in seen_uas)
+    assert any("Foxet/1.0" in ua for ua in seen_uas)
 
     codec, pix_fmt, w, h, dur = _ffprobe_info(out_clip)
     assert codec == "h264"

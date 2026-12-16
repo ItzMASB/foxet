@@ -19,6 +19,20 @@ class CoverrQuotaExceededError(RuntimeError):
     """Raised when Coverr returns HTTP 429 so the current job stops querying Coverr cleanly."""
 
 
+class CoverrAuthError(RuntimeError):
+    """Raised on the first Coverr HTTP 401/403 response so Coverr is paused for the job."""
+
+    def __init__(self, status_code: int) -> None:
+        super().__init__(
+            f"Coverr rejected API key (HTTP {status_code}); pausing Coverr for the remainder of this job."
+        )
+        self.status_code = status_code
+
+
+class CoverrDisabledError(RuntimeError):
+    """Raised when Coverr was already paused earlier in the current job."""
+
+
 def _coerce_int(value: Any) -> Optional[int]:
     try:
         if value is None:
@@ -203,12 +217,7 @@ async def search_coverr(
     for attempt in range(max(1, max_attempts)):
         async with semaphore:
             if disabled_providers is not None and "coverr" in disabled_providers:
-                request = httpx.Request("GET", COVERR_VIDEOS_URL, params=params)
-                raise httpx.HTTPStatusError(
-                    "coverr already disabled for this job.",
-                    request=request,
-                    response=httpx.Response(401, request=request),
-                )
+                raise CoverrDisabledError("coverr already disabled for this job.")
             try:
                 response = await client.get(
                     COVERR_VIDEOS_URL,
@@ -229,7 +238,7 @@ async def search_coverr(
                 if response.status_code in (401, 403):
                     if disabled_providers is not None:
                         disabled_providers.add("coverr")
-                    response.raise_for_status()
+                    raise CoverrAuthError(response.status_code)
 
         if response is not None:
             if response.status_code == 200:

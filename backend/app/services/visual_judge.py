@@ -33,6 +33,41 @@ _OFF_THEME_MISMATCH_RE = re.compile(
     r"flowers?|bouquets?|tulips?|dais(?:y|ies)|daffodils?|hibiscus|sunflowers?|blossoms?|petals?)\b",
     re.IGNORECASE,
 )
+_ELECTRICITY_SCENE_RE = re.compile(
+    r"\b(?:electric|electrical|electricity|alternating\s+current|direct\s+current|"
+    r"voltages?|circuits?|power\s+grids?|power\s+lines?|transformers?|generators?|"
+    r"substations?|wiring|electric\s+arc)\b",
+    re.IGNORECASE,
+)
+_WATER_EXPLICIT_RE = re.compile(
+    r"\b(?:water|ocean|sea|waves?|rivers?|hydroelectric|hydro|niagara|waterfalls?|"
+    r"streams?|lakes?|tidal)\b",
+    re.IGNORECASE,
+)
+_WATER_CLIP_RE = re.compile(
+    r"\b(?:oceans?|seas?|seascape|waves?|surf|surfing|beach(?:es)?|coastlines?|shorelines?|"
+    r"underwater|coral|rivers?|streams?|waterfalls?|lakes?|ripples?|tides?|tidal|marines?)\b",
+    re.IGNORECASE,
+)
+_ABSTRACT_PAINT_FLUID_RE = re.compile(
+    r"\b(?:paint|paints|painted|acrylic|acrylics|ink|inks|oil\s+bubbles?|soap\s+bubbles?|"
+    r"bubbles?|fluid\s+art|liquid\s+art|marbling|glitter|confetti|pigments?|"
+    r"paint\s+drops?|colorful\s+drops?|abstract\s+fluid|abstract\s+liquid|"
+    r"pouring\s+paint|color\s+splash)\b",
+    re.IGNORECASE,
+)
+_CHECKOUT_UI_CLIP_RE = re.compile(
+    r"\b(?:paypal|checkouts?|check\s+out|credit\s+cards?|debit\s+cards?|security\s+code|"
+    r"cvv|shopping\s+carts?|add\s+to\s+cart|e-?commerce|online\s+payments?|payment\s+forms?|"
+    r"login\s+forms?|login\s+screen|sign\s+in\s+form|password\s+input|billing\s+forms?|"
+    r"buy\s+now|order\s+summary)\b",
+    re.IGNORECASE,
+)
+_PAYMENT_CONTEXT_RE = re.compile(
+    r"\b(?:paypal|checkout|payment|payments|e-?commerce|online\s+shop|shopping\s+cart|"
+    r"credit\s+card|debit\s+card|billing|invoice|purchase|login|sign\s+in|password)\b",
+    re.IGNORECASE,
+)
 
 
 class VisualScoringUnavailableError(RuntimeError):
@@ -254,6 +289,29 @@ def compute_lite_match_score(
     if _OFF_THEME_MISMATCH_RE.search(clip_text_lower) and not _OFF_THEME_MISMATCH_RE.search(expected_text_lower):
         topic_relevance = 0.0
 
+    # Electricity homonym trap: reject ocean/water clips on electricity/current scenes unless water/hydro is explicitly requested.
+    if (
+        _ELECTRICITY_SCENE_RE.search(expected_text_lower)
+        and not _WATER_EXPLICIT_RE.search(spoken_line.lower())
+        and _WATER_CLIP_RE.search(clip_text_lower)
+    ):
+        topic_relevance = 0.0
+
+    # Abstract paint / fluid / oil bubbles tagged with "space" / "cosmos": reject on non-art/space/documentary scenes.
+    if (
+        not allow_artwork
+        and _ABSTRACT_PAINT_FLUID_RE.search(clip_text_lower)
+        and not _ABSTRACT_PAINT_FLUID_RE.search(expected_text_lower)
+    ):
+        topic_relevance = 0.0
+
+    # Web checkout / PayPal / credit-card / login forms: reject unless the script is about online payments.
+    if (
+        _CHECKOUT_UI_CLIP_RE.search(clip_text_lower)
+        and not _PAYMENT_CONTEXT_RE.search(expected_text_lower)
+    ):
+        topic_relevance = 0.0
+
     # Hard semantic/topic gate: zero/low topic relevance is capped <= 0.25 regardless of HD/aspect/duration/video bonuses.
     if topic_relevance < 0.15:
         gated = (
@@ -313,7 +371,10 @@ async def _load_image_bytes(
     if parsed.scheme not in {"http", "https"}:
         return None
 
-    headers = {"User-Agent": FOXET_USER_AGENT}
+    headers = {
+        "User-Agent": FOXET_USER_AGENT,
+        "Api-User-Agent": FOXET_USER_AGENT,
+    }
     try:
         if http_client is not None:
             resp = await http_client.get(url, headers=headers, follow_redirects=True)
@@ -448,6 +509,9 @@ class VisualJudge:
                         + artwork_clause
                         + "AI-generated artifacts/CGI illustrations, obvious stock watermarks, blurry footage, "
                         "toys/LEGOs/cartoons, indoor conference rooms/podium speeches/award ceremony crowds when outdoors/space/science/action is needed, "
+                        "ocean waves/beaches/water currents on electricity or alternating-current scenes (homonym trap for 'current'), "
+                        "abstract paint, acrylic, ink, oil/soap bubbles, glitter, or confetti clips masquerading as space/cosmos planets, "
+                        "web checkout, PayPal/credit-card payment forms, security-code inputs, or login screens unless the script explicitly discusses online payments, "
                         "completely off-theme nature/flower closeups (such as macro flowers, petals, or blossoms matched via generic tags like 'camera' or 'sunlight') whenever they clash with story_theme, "
                         "or off-theme literal homographs (e.g. a panda bear for 'giant planets', or a human back for 'back in time').\n"
                         "Return JSON: {\"candidates\": [{\"index\": 1, \"visual_score\": 0.0-1.0, \"is_relevant\": true/false, \"reject_reason\": null or string}]}"

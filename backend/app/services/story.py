@@ -254,6 +254,72 @@ def _infer_local_story_theme(full_transcript: str) -> str:
     return "cinematic nature landscape"
 
 
+_ELECTRICITY_CONTEXT_RE = re.compile(
+    r"\b(?:electric|electrical|electricity|alternating\s+current|direct\s+current|"
+    r"voltage|circuits?|power\s+grids?|power\s+lines?|transformers?|generators?|"
+    r"wiring|nikola\s+tesla|thomas\s+edison|westinghouse)\b",
+    re.IGNORECASE,
+)
+_WATER_EXPLICIT_CONTEXT_RE = re.compile(
+    r"\b(?:water|ocean|sea|waves?|rivers?|hydroelectric|hydro|niagara|waterfalls?|tidal)\b",
+    re.IGNORECASE,
+)
+_SPACE_THEME_RE = re.compile(
+    r"\b(?:space|cosmos|galaxy|galaxies|universe|planets?|solar\s+system|voyager|"
+    r"apollo|nasa|spacecraft|stars?|astronomy|orbit|earth|saturn|jupiter|neptune)\b",
+    re.IGNORECASE,
+)
+_DISTANCE_LINE_RE = re.compile(
+    r"\b(?:miles?\s+away|billions?\s+of\s+miles|millions?\s+of\s+miles|light\s+years?|"
+    r"across\s+the\s+void|beyond\s+our\s+reach)\b",
+    re.IGNORECASE,
+)
+_SPACE_QUERY_TOKEN_RE = re.compile(
+    r"\b(?:space|stars?|galaxy|galaxies|planet|planets|cosmos|spacecraft|voyager|"
+    r"earth|orbit|nebula|universe|astronaut|satellite)\b",
+    re.IGNORECASE,
+)
+_SCREEN_LINE_RE = re.compile(r"\b(?:screens?|monitors?|displays?)\b", re.IGNORECASE)
+_SPACE_SCREEN_ANCHORED_RE = re.compile(
+    r"\b(?:mission\s+control|telemetry|observatory|radar|space|satellite|nasa|control\s+room)\b",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_video_query(
+    query: str,
+    *,
+    spoken_line: str,
+    story_theme: Optional[str],
+    prefers_photo: bool,
+) -> str:
+    """Fix stock homonyms ('alternating current' -> ocean) and theme-drift distance/screen queries."""
+    clean = " ".join(query.strip().split())
+    if prefers_photo:
+        return clean
+
+    combined_ctx = f"{spoken_line} {story_theme or ''}".lower()
+    if (
+        _ELECTRICITY_CONTEXT_RE.search(combined_ctx)
+        and not _WATER_EXPLICIT_CONTEXT_RE.search(spoken_line.lower())
+        and re.search(r"\bcurrent\b", clean, flags=re.IGNORECASE)
+    ):
+        return (
+            "high voltage electricity"
+            if re.search(r"\bvoltage|grid|lines?\b", combined_ctx)
+            else "electric arc lightning"
+        )
+
+    is_space_doc = bool(_SPACE_THEME_RE.search(combined_ctx))
+    if is_space_doc:
+        if _SCREEN_LINE_RE.search(spoken_line) and not _SPACE_SCREEN_ANCHORED_RE.search(clean):
+            return "mission control computer monitors"
+        if _DISTANCE_LINE_RE.search(spoken_line) and not _SPACE_QUERY_TOKEN_RE.search(clean):
+            return "deep space stars galaxy"
+
+    return clean
+
+
 def extract_local_visual_queries(
     full_transcript: str,
     scenes: list[PacedScene],
@@ -300,10 +366,15 @@ def extract_local_visual_queries(
             if prefers_photo and entity_focus and len(entity_focus.split()) >= 2
             else " ".join(keywords[:3])
         )
-        visual_query = _normalize_2_to_4_word_query(
-            raw_query,
-            theme_tokens=theme_tokens,
-            backup_tokens=keywords,
+        visual_query = _sanitize_video_query(
+            _normalize_2_to_4_word_query(
+                raw_query,
+                theme_tokens=theme_tokens,
+                backup_tokens=keywords,
+            ),
+            spoken_line=scene.spoken_line,
+            story_theme=story_theme,
+            prefers_photo=prefers_photo,
         )
         fallback_query = _normalize_2_to_4_word_query(
             story_theme,
@@ -351,8 +422,12 @@ def _build_story_prompt(
         "- Return top-level story_theme (2 to 4 words) plus one scenes entry per scene_id.\n"
         "- visual_query MUST be a concrete 2 to 4 word phrase anchored in story_theme and the spoken line "
         "(e.g. 'Saturn rings deep space', 'Mars rover dusty crater').\n"
-        "- NEVER interpret idioms, transitions, or figurative lines literally without story_theme context "
+        "- AVOID homonyms that trigger wrong stock footage: for electricity/power scenes, NEVER emit bare 'current' or "
+        "'alternating current' (which returns ocean water currents); use 'electric arc lightning' or 'high voltage electricity'.\n"
+        "- NEVER interpret idioms, transitions, distances, or screens literally without story_theme context "
         "(e.g., in a space documentary, 'to turn the camera around' -> 'spacecraft camera space', NOT an office desk or laptop; "
+        "'billions of miles away' -> 'deep space stars galaxy', NOT empty desert highways; "
+        "'back to our screens' -> 'mission control computer monitors', NOT web checkout pages or TV living rooms; "
         "'In a single beam of sunlight' -> 'sunbeam dark space', NOT a green forest; "
         "'For decades' / 'back home' -> anchor to the subject/setting of story_theme, NEVER generic clocks or living rooms).\n"
         "- NEVER emit isolated ambiguous single words like 'giant', 'back', 'home', or 'tiny'.\n"
@@ -492,7 +567,12 @@ class StoryService:
                 clean_query = (
                     _clean_entity_focus(raw_clean_query) or raw_clean_query
                     if prefers_photo
-                    else raw_clean_query
+                    else _sanitize_video_query(
+                        raw_clean_query,
+                        spoken_line=scene.spoken_line,
+                        story_theme=resolved_theme,
+                        prefers_photo=False,
+                    )
                 )
                 resolved[scene.id] = SceneVisualPlan(
                     scene_id=scene.id,

@@ -149,7 +149,10 @@ async def download_asset(
     if parsed.scheme not in {"http", "https"}:
         raise ValueError(f"Unsupported asset URL scheme: '{parsed.scheme}' in '{url}'.")
 
-    headers = {"User-Agent": FOXET_USER_AGENT}
+    headers = {
+        "User-Agent": FOXET_USER_AGENT,
+        "Api-User-Agent": FOXET_USER_AGENT,
+    }
 
     async def _stream_with(client: httpx.AsyncClient) -> None:
         async with client.stream(
