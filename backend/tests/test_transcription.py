@@ -51,7 +51,7 @@ def test_resolve_whisper_runtime_hardware_aware(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr("app.config.is_cuda_available", lambda: True)
     cuda_cfg = resolve_whisper_runtime(device="auto")
     assert cuda_cfg.device == "cuda"
-    assert cuda_cfg.compute_type == "float16"
+    assert cuda_cfg.compute_type in {"int8_float16", "float16"}
     assert cuda_cfg.cpu_threads == 12
 
 

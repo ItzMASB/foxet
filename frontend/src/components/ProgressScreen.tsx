@@ -8,11 +8,13 @@ import {
   Loader2,
 } from "lucide-react";
 import { getJob, getTimeline } from "../api/client";
+import { useSmoothEta } from "../hooks/useSmoothEta";
 import type {
   JobStatus,
   PipelineStepName,
   Timeline,
 } from "../types/contract";
+import { formatDurationShort } from "../utils/format";
 
 interface ProgressScreenProps {
   initialJob: JobStatus;
@@ -45,11 +47,21 @@ export function ProgressScreen({
   const [pollError, setPollError] = useState<string | null>(null);
   const [showDetails, setShowDetails] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
+  const [etaReceivedAt, setEtaReceivedAt] = useState<number | null>(() =>
+    initialJob.eta_seconds !== undefined && initialJob.eta_seconds !== null
+      ? Date.now()
+      : null,
+  );
 
   useEffect(() => {
     setJob(initialJob);
     setPollError(null);
     setElapsedSec(0);
+    setEtaReceivedAt(
+      initialJob.eta_seconds !== undefined && initialJob.eta_seconds !== null
+        ? Date.now()
+        : null,
+    );
   }, [initialJob]);
 
   useEffect(() => {
@@ -75,6 +87,11 @@ export function ProgressScreen({
       try {
         const latest = await getJob(job.job_id);
         if (!cancelled) {
+          setEtaReceivedAt(
+            latest.eta_seconds !== undefined && latest.eta_seconds !== null
+              ? Date.now()
+              : null,
+          );
           setJob(latest);
           setPollError(null);
         }
@@ -129,15 +146,12 @@ export function ProgressScreen({
       ? "Timeline ready"
       : FRIENDLY_STEP_LABELS.transcribing;
 
-  const estimatedRemainingSec =
-    job.progress_percent > 5 && job.progress_percent < 100 && elapsedSec > 0
-      ? Math.max(
-          1,
-          Math.round(
-            (elapsedSec * (100 - job.progress_percent)) / job.progress_percent
-          )
-        )
-      : null;
+  const isJobActive = job.status === "queued" || job.status === "running";
+  const smoothEta = useSmoothEta(
+    job.eta_seconds ?? null,
+    etaReceivedAt,
+    isJobActive,
+  );
 
   return (
     <div className="mx-auto flex max-w-2xl flex-col items-center py-6">
@@ -160,9 +174,11 @@ export function ProgressScreen({
               {job.progress_percent}%
             </div>
             <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              Elapsed {elapsedSec}s
-              {estimatedRemainingSec !== null
-                ? ` · ~${estimatedRemainingSec}s left`
+              Elapsed {formatDurationShort(elapsedSec)}
+              {isJobActive
+                ? smoothEta === null
+                  ? " · Estimating..."
+                  : ` · ~${formatDurationShort(smoothEta)} left`
                 : ""}
             </p>
           </div>

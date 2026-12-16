@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -41,11 +43,11 @@ STEP_LABELS: dict[PipelineStepName, str] = {
 }
 
 STEP_PROGRESS_PCT: dict[PipelineStepName, int] = {
-    "transcribing": 15,
-    "pacing": 35,
-    "understanding": 55,
-    "searching": 80,
-    "assembling": 95,
+    "transcribing": 5,
+    "pacing": 32,
+    "understanding": 36,
+    "searching": 53,
+    "assembling": 92,
 }
 
 
@@ -86,6 +88,8 @@ class JobManager:
         self._llm_router = llm_router or getattr(story_service, "_llm_router", None) or LLMRouter(config)
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._job_projects: dict[str, str] = {}
+        self._progress_lock = threading.Lock()
+        self._last_progress_save: dict[str, float] = {}
 
     def submit_job(
         self,
@@ -172,46 +176,111 @@ class JobManager:
 
     def _start_step(self, job: JobStatus, step_name: PipelineStepName, message: str) -> None:
         now = _utcnow()
-        job.status = "running"
-        job.current_step = step_name
-        job.progress_percent = STEP_PROGRESS_PCT[step_name]
-        job.message = message
-        job.updated_at = now
-        for step in job.steps:
-            if step.name == step_name:
-                step.status = "in_progress"
-                step.message = message
-                step.started_at = now
-                break
-        self._project_store.save_job(job)
+        with self._progress_lock:
+            job.status = "running"
+            job.current_step = step_name
+            job.progress_percent = max(job.progress_percent, STEP_PROGRESS_PCT[step_name])
+            job.eta_seconds = None
+            job.stage_completed = None
+            job.stage_total = None
+            job.message = message
+            job.updated_at = now
+            for step in job.steps:
+                if step.name == step_name:
+                    step.status = "in_progress"
+                    step.message = message
+                    step.started_at = now
+                    break
+            self._project_store.save_job(job)
+            self._last_progress_save[job.job_id] = time.monotonic()
         logger.info("Job %s step '%s' started: %s", job.job_id, step_name, message)
 
-    def _complete_step(self, job: JobStatus, step_name: PipelineStepName, message: str) -> None:
+    def _update_stage_progress(
+        self,
+        job: JobStatus,
+        *,
+        pct_start: int,
+        pct_end: int,
+        eta_seconds: Optional[float],
+        stage_completed: Optional[int],
+        stage_total: Optional[int],
+        message: Optional[str] = None,
+        force: bool = False,
+    ) -> None:
         now = _utcnow()
-        job.updated_at = now
-        for step in job.steps:
-            if step.name == step_name:
-                step.status = "completed"
-                step.message = message
-                step.completed_at = now
-                break
-        self._project_store.save_job(job)
+        now_mono = time.monotonic()
+        with self._progress_lock:
+            if stage_total is not None and stage_total > 0 and stage_completed is not None:
+                ratio = min(1.0, max(0.0, stage_completed / stage_total))
+                target_pct = int(round(pct_start + ratio * (pct_end - pct_start)))
+                job.progress_percent = max(job.progress_percent, min(pct_end, target_pct))
+            job.eta_seconds = eta_seconds
+            job.stage_completed = stage_completed
+            job.stage_total = stage_total
+            if message:
+                job.message = message
+                for step in job.steps:
+                    if step.name == job.current_step and step.status == "in_progress":
+                        step.message = message
+                        break
+            job.updated_at = now
+
+            is_wait_msg = bool(message and ("Waiting" in message or "Retrying" in message))
+            is_stage_end = bool(
+                stage_total is not None
+                and stage_completed is not None
+                and stage_completed >= stage_total
+            )
+            last_saved = self._last_progress_save.get(job.job_id, 0.0)
+            if force or is_wait_msg or is_stage_end or (now_mono - last_saved) >= 0.25:
+                self._project_store.save_job(job)
+                self._last_progress_save[job.job_id] = now_mono
+
+    def _complete_step(
+        self,
+        job: JobStatus,
+        step_name: PipelineStepName,
+        message: str,
+        *,
+        progress_percent: Optional[int] = None,
+    ) -> None:
+        now = _utcnow()
+        with self._progress_lock:
+            if progress_percent is not None:
+                job.progress_percent = max(job.progress_percent, progress_percent)
+            job.eta_seconds = None
+            job.stage_completed = None
+            job.stage_total = None
+            job.updated_at = now
+            for step in job.steps:
+                if step.name == step_name:
+                    step.status = "completed"
+                    step.message = message
+                    step.completed_at = now
+                    break
+            self._project_store.save_job(job)
+            self._last_progress_save[job.job_id] = time.monotonic()
         logger.info("Job %s step '%s' completed: %s", job.job_id, step_name, message)
 
     def _fail_job(self, job: JobStatus, error_message: str) -> None:
         now = _utcnow()
-        job.status = "failed"
-        job.error = error_message
-        job.message = f"Failed: {error_message}"
-        job.updated_at = now
-        job.completed_at = now
-        for step in job.steps:
-            if step.name == job.current_step and step.status == "in_progress":
-                step.status = "failed"
-                step.message = error_message
-                step.completed_at = now
-                break
-        self._project_store.save_job(job)
+        with self._progress_lock:
+            job.status = "failed"
+            job.error = error_message
+            job.eta_seconds = None
+            job.stage_completed = None
+            job.stage_total = None
+            job.message = f"Failed: {error_message}"
+            job.updated_at = now
+            job.completed_at = now
+            for step in job.steps:
+                if step.name == job.current_step and step.status == "in_progress":
+                    step.status = "failed"
+                    step.message = error_message
+                    step.completed_at = now
+                    break
+            self._project_store.save_job(job)
+            self._last_progress_save.pop(job.job_id, None)
         logger.error("Job %s failed at step '%s': %s", job.job_id, job.current_step, error_message)
 
     async def _run_job(self, *, job_id: str, audio_path: Path, audio_ext: str) -> None:
@@ -230,7 +299,30 @@ class JobManager:
                 "transcribing",
                 "Transcribing voiceover locally with faster-whisper...",
             )
-            transcript = await asyncio.to_thread(self._transcriber.transcribe, audio_path)
+
+            def _on_transcribe_progress(
+                completed: int,
+                total: int,
+                eta_seconds: Optional[float],
+                message: Optional[str],
+            ) -> None:
+                self._update_stage_progress(
+                    job,
+                    pct_start=5,
+                    pct_end=31,
+                    eta_seconds=eta_seconds,
+                    stage_completed=completed,
+                    stage_total=total,
+                    message=message,
+                )
+
+            transcript = await asyncio.to_thread(
+                self._transcriber.transcribe,
+                audio_path,
+                progress_callback=_on_transcribe_progress,
+            )
+            warnings.extend(transcript.warnings)
+            job.warnings = list(dict.fromkeys(warnings))
             self._project_store.save_transcript(
                 job.project_id,
                 transcript.model_dump(mode="json"),
@@ -239,6 +331,7 @@ class JobManager:
                 job,
                 "transcribing",
                 f"Transcribed {len(transcript.words)} words ({transcript.duration_sec:.2f}s).",
+                progress_percent=31,
             )
 
             # 2. Scene Pacing
@@ -257,6 +350,7 @@ class JobManager:
                 job,
                 "pacing",
                 f"Created {len(paced_scenes)} contiguous scenes.",
+                progress_percent=35,
             )
 
             # 3. Story Understanding
@@ -265,12 +359,30 @@ class JobManager:
                 "understanding",
                 "Generating cohesive visual queries...",
             )
+
+            def _on_story_progress(
+                completed: int,
+                total: int,
+                eta_seconds: Optional[float],
+                message: Optional[str],
+            ) -> None:
+                self._update_stage_progress(
+                    job,
+                    pct_start=36,
+                    pct_end=52,
+                    eta_seconds=eta_seconds,
+                    stage_completed=completed,
+                    stage_total=total,
+                    message=message,
+                )
+
             story_result = await self._story_service.generate_visual_queries(
                 transcript.text,
                 paced_scenes,
                 job.settings,
                 stored_settings,
                 router_session=router_session,
+                progress_callback=_on_story_progress,
             )
             warnings.extend(story_result.warnings)
             job.warnings = list(dict.fromkeys(warnings))
@@ -278,6 +390,7 @@ class JobManager:
                 job,
                 "understanding",
                 f"Generated visual queries via {story_result.story_engine}.",
+                progress_percent=52,
             )
 
             # 4. Media Search
@@ -286,6 +399,28 @@ class JobManager:
                 "searching",
                 "Searching Coverr, Pixabay, and real-photo archives...",
             )
+
+            def _on_search_progress(
+                phase: str,
+                completed: int,
+                total: int,
+                eta_seconds: Optional[float],
+                message: Optional[str],
+            ) -> None:
+                if phase == "gather":
+                    pct_start, pct_end = 53, 72
+                else:
+                    pct_start, pct_end = 72, 91
+                self._update_stage_progress(
+                    job,
+                    pct_start=pct_start,
+                    pct_end=pct_end,
+                    eta_seconds=eta_seconds,
+                    stage_completed=completed,
+                    stage_total=total,
+                    message=message,
+                )
+
             media_result = await self._media_search_service.search_scenes(
                 paced_scenes,
                 story_result.plans_by_scene_id,
@@ -293,6 +428,7 @@ class JobManager:
                 stored_settings,
                 story_theme=story_result.story_theme,
                 router_session=router_session,
+                progress_callback=_on_search_progress,
             )
             warnings.extend(media_result.warnings)
             job.warnings = list(dict.fromkeys(warnings))
@@ -300,6 +436,7 @@ class JobManager:
                 job,
                 "searching",
                 f"Matched B-roll across {len(paced_scenes)} scenes.",
+                progress_percent=91,
             )
 
             # 5. Assemble & Validate Timeline
@@ -369,18 +506,28 @@ class JobManager:
                 ),
             )
             self._project_store.save_timeline(job.project_id, timeline)
-            self._complete_step(job, "assembling", "timeline.json validated and saved.")
+            self._complete_step(
+                job,
+                "assembling",
+                "timeline.json validated and saved.",
+                progress_percent=99,
+            )
 
-            job.status = "completed"
-            job.current_step = None
-            job.progress_percent = 100
-            job.message = "Timeline ready"
-            job.warnings = list(dict.fromkeys(warnings))
-            job.timeline_ready = True
-            job.timeline_url = f"/api/projects/{job.project_id}/timeline"
-            job.updated_at = now
-            job.completed_at = now
-            self._project_store.save_job(job)
+            with self._progress_lock:
+                job.status = "completed"
+                job.current_step = None
+                job.progress_percent = 100
+                job.eta_seconds = 0.0
+                job.stage_completed = None
+                job.stage_total = None
+                job.message = "Timeline ready"
+                job.warnings = list(dict.fromkeys(warnings))
+                job.timeline_ready = True
+                job.timeline_url = f"/api/projects/{job.project_id}/timeline"
+                job.updated_at = now
+                job.completed_at = now
+                self._project_store.save_job(job)
+                self._last_progress_save.pop(job.job_id, None)
         except asyncio.CancelledError:
             self._fail_job(job, "Job cancelled during shutdown.")
             raise

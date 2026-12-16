@@ -26,7 +26,8 @@ AVAILABLE_GEMINI_MODELS: tuple[str, ...] = (
 DEFAULT_OPENROUTER_MODEL = "openrouter/free"
 DEFAULT_GROQ_MODEL = "openai/gpt-oss-20b"
 DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
-DEFAULT_VISUAL_SCORING_MODE = "lite"
+DEFAULT_VISUAL_SCORING_MODE = "full"
+DEFAULT_LOCAL_VLM_URL = os.getenv("FOXET_LOCAL_VLM_URL", "").strip() or None
 BENCHMARK_CACHE_TTL_SECONDS = 7 * 24 * 60 * 60
 DEFAULT_EXPORT_FPS = 30
 
@@ -58,13 +59,38 @@ def detect_available_cpu_threads() -> int:
 
 
 def is_cuda_available() -> bool:
-    """Check whether CTranslate2 detects at least one CUDA device."""
+    """Check whether CTranslate2 detects at least one usable CUDA device."""
     try:
         import ctranslate2
 
-        return int(ctranslate2.get_cuda_device_count()) > 0
+        if int(ctranslate2.get_cuda_device_count()) <= 0:
+            return False
+        supported_fn = getattr(ctranslate2, "get_supported_compute_types", None)
+        if callable(supported_fn):
+            supported = supported_fn("cuda")
+            return bool(supported)
+        return True
     except Exception:
         return False
+
+
+def preferred_cuda_compute_type() -> str:
+    """Select the fastest reliable CUDA compute_type supported (preferring int8_float16 on Pascal/GTX 1060)."""
+    try:
+        import ctranslate2
+
+        supported_fn = getattr(ctranslate2, "get_supported_compute_types", None)
+        if callable(supported_fn):
+            supported = {str(item).lower() for item in supported_fn("cuda")}
+            if "int8_float16" in supported:
+                return "int8_float16"
+            if "float16" in supported:
+                return "float16"
+            if "int8" in supported:
+                return "int8"
+    except Exception:
+        pass
+    return "int8_float16"
 
 
 @dataclass(frozen=True)
@@ -83,7 +109,7 @@ def resolve_whisper_runtime(
 ) -> WhisperRuntimeConfig:
     """Resolve Whisper device, compute type, and explicit CPU thread count.
 
-    When device == "auto", selects CUDA (float16) if available, otherwise CPU (int8).
+    When device == "auto", selects CUDA (int8_float16/float16) if available, otherwise CPU (int8).
     Always returns a positive explicit cpu_threads count based on available cores.
     """
     raw_device = (device or os.getenv("FOXET_WHISPER_DEVICE") or DEFAULT_WHISPER_DEVICE).strip().lower()
@@ -96,7 +122,7 @@ def resolve_whisper_runtime(
 
     raw_compute = compute_type or os.getenv("FOXET_WHISPER_COMPUTE_TYPE")
     if raw_compute is None or raw_compute.strip().lower() in {"", "auto", "default"}:
-        resolved_compute = "float16" if resolved_device == "cuda" else "int8"
+        resolved_compute = preferred_cuda_compute_type() if resolved_device == "cuda" else "int8"
     else:
         resolved_compute = raw_compute.strip()
 
@@ -198,6 +224,9 @@ class AppConfig:
             os.getenv("FOXET_VISUAL_SCORING_MODE", DEFAULT_VISUAL_SCORING_MODE).strip().lower()
             or DEFAULT_VISUAL_SCORING_MODE
         )
+    )
+    local_vlm_url: Optional[str] = field(
+        default_factory=lambda: os.getenv("FOXET_LOCAL_VLM_URL", "").strip() or None
     )
 
     def __post_init__(self) -> None:

@@ -8,7 +8,7 @@ import json
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional, TypeVar
+from typing import Any, Awaitable, Callable, Optional, TypeVar
 
 import httpx
 from google import genai
@@ -36,6 +36,8 @@ from app.services.http_client import create_ipv4_async_client, format_exception_
 OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
 GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models"
+GEMINI_503_BACKOFF_SECONDS: tuple[float, ...] = (2.0, 5.0)
+MAX_SLOT_COOLDOWN_SEC: float = 60.0
 
 ModelT = TypeVar("ModelT", bound=BaseModel)
 
@@ -69,6 +71,10 @@ class NoVisionSlotAvailableError(LLMRouterError):
     """Raised when no vision-capable AI slot is enabled or configured."""
 
 
+class PayloadTooLargeError(LLMRouterError):
+    """Raised when configured providers reject a request because the payload exceeds token/size limits (HTTP 413)."""
+
+
 def _scrub_secret(text: str, secret: Optional[str]) -> str:
     if not text:
         return ""
@@ -80,9 +86,79 @@ def _scrub_secret(text: str, secret: Optional[str]) -> str:
     return text.replace(stripped, "***")
 
 
+def _strip_think_blocks(raw_text: str) -> str:
+    """Remove `<think>...</think>` reasoning blocks emitted by reasoning models before JSON extraction."""
+    if not raw_text:
+        return ""
+    cleaned = re.sub(r"<think>.*?</think>", "", raw_text, flags=re.IGNORECASE | re.DOTALL)
+    # Handle truncated unclosed <think> tags appearing right before JSON or alone.
+    cleaned = re.sub(r"<think>.*?(?=[\{\[])", "", cleaned, flags=re.IGNORECASE | re.DOTALL)
+    if "<think>" in cleaned.lower():
+        cleaned = re.sub(r"<think>.*$", "", cleaned, flags=re.IGNORECASE | re.DOTALL)
+    return cleaned.strip()
+
+
+def _extract_openai_message_text(choice: dict[str, Any]) -> str:
+    """Extract clean text from OpenAI-compatible choices, checking reasoning/fallback fields and stripping `<think>`."""
+    message = choice.get("message") or {}
+    candidates: list[Any] = [
+        message.get("content"),
+        message.get("output_text"),
+        message.get("reasoning_content"),
+        message.get("reasoning"),
+        choice.get("text"),
+    ]
+    for raw in candidates:
+        text = ""
+        if isinstance(raw, list):
+            parts = [str(part.get("text") or "") for part in raw if isinstance(part, dict)]
+            text = "\n".join(p for p in parts if p)
+        elif isinstance(raw, str):
+            text = raw
+        cleaned = _strip_think_blocks(text)
+        if cleaned:
+            return cleaned
+
+    tool_calls = message.get("tool_calls") or []
+    if isinstance(tool_calls, list):
+        for tool_call in tool_calls:
+            if isinstance(tool_call, dict):
+                fn = tool_call.get("function") or {}
+                args = fn.get("arguments")
+                if isinstance(args, str) and args.strip():
+                    cleaned = _strip_think_blocks(args)
+                    if cleaned:
+                        return cleaned
+    return ""
+
+
+def _is_payload_too_large_error(exc: Exception) -> bool:
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+        if exc.response.status_code == 413:
+            return True
+    msg = str(exc).lower()
+    return any(
+        marker in msg
+        for marker in (
+            "413",
+            "payload too large",
+            "request entity too large",
+            "request too large",
+            "context length exceeded",
+        )
+    )
+
+
+def _is_gemini_503_error(exc: Exception) -> bool:
+    if isinstance(exc, genai_errors.APIError) and getattr(exc, "code", None) == 503:
+        return True
+    msg = str(exc).lower()
+    return "503" in msg or "unavailable" in msg or "high demand" in msg or "overloaded" in msg
+
+
 def _extract_json_payload(raw_text: str) -> Any:
-    """Parse JSON from direct output or markdown-fenced responses."""
-    cleaned = raw_text.strip()
+    """Parse JSON from direct output, reasoning-stripped text, or markdown-fenced responses."""
+    cleaned = _strip_think_blocks(raw_text)
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
         cleaned = re.sub(r"\s*```$", "", cleaned)
@@ -140,13 +216,24 @@ class LLMCallResult:
 
 @dataclass
 class LLMRouterSession:
-    """Per-job execution state tracking slot cooldowns and model discovery."""
+    """Per-job execution state tracking bounded slot cooldowns and model discovery."""
 
     router: LLMRouter
     settings: StoredSettings
     cooled_down_slots: dict[str, str] = field(default_factory=dict)
+    cooldown_until: dict[str, float] = field(default_factory=dict)
     resolved_models: dict[str, str] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+    _wait_start_cb: Optional[Callable[[float, str], None]] = field(default=None, repr=False)
+    _wait_end_cb: Optional[Callable[[], None]] = field(default=None, repr=False)
+
+    def set_wait_callbacks(
+        self,
+        on_wait_start: Optional[Callable[[float, str], None]],
+        on_wait_end: Optional[Callable[[], None]],
+    ) -> None:
+        self._wait_start_cb = on_wait_start
+        self._wait_end_cb = on_wait_end
 
     def _default_model(self, slot: StoredAIProviderSlot) -> str:
         explicit = (slot.model or "").strip()
@@ -169,31 +256,66 @@ class LLMRouterSession:
             return True
         return bool((slot.api_key or "").strip())
 
+    def is_slot_cooling_down(self, slot_id: str) -> bool:
+        """Return True if slot_id is actively cooling down, expiring capped 60s cooldowns automatically."""
+        deadline = self.cooldown_until.get(slot_id)
+        if deadline is not None:
+            if self.router._clock_fn() >= deadline:
+                self.cooldown_until.pop(slot_id, None)
+                self.cooled_down_slots.pop(slot_id, None)
+                return False
+            return True
+        return slot_id in self.cooled_down_slots
+
     def has_usable_text_slots(self) -> bool:
         return any(
-            self._slot_is_configured(slot) and slot.id not in self.cooled_down_slots
+            self._slot_is_configured(slot) and not self.is_slot_cooling_down(slot.id)
             for slot in self.settings.sorted_ai_slots()
         )
 
     def has_usable_vision_slots(self) -> bool:
         for slot in self.settings.sorted_ai_slots():
-            if not self._slot_is_configured(slot) or slot.id in self.cooled_down_slots:
+            if not self._slot_is_configured(slot) or self.is_slot_cooling_down(slot.id):
                 continue
             model_hint = self._default_model(slot)
             if slot.provider == "ollama" and not model_hint:
                 # Only count Ollama as vision-ready upfront if a model with vision tags is set
-                # or let runtime check discover it; avoid triggering gemini_vision solely for unconfigured Ollama.
+                # or let runtime check discover it; avoid triggering cloud vision solely for unconfigured Ollama.
                 continue
             if slot_supports_vision(slot, model_hint):
                 return True
         return False
 
-    def mark_cooldown(self, slot: StoredAIProviderSlot, reason: str) -> None:
+    def mark_cooldown(
+        self,
+        slot: StoredAIProviderSlot,
+        reason: str,
+        *,
+        duration_sec: Optional[float] = None,
+    ) -> None:
         safe_reason = _scrub_secret(reason, slot.api_key).strip()
+        capped_sec = min(
+            MAX_SLOT_COOLDOWN_SEC,
+            max(0.0, float(self.router._slot_cooldown_sec if duration_sec is None else duration_sec)),
+        )
+        self.cooldown_until[slot.id] = float(self.router._clock_fn()) + capped_sec
         self.cooled_down_slots[slot.id] = safe_reason
-        warning = f"AI slot {slot.name} ({slot.provider}) cooling down for this job: {safe_reason}"
+        warning = (
+            f"AI slot {slot.name} ({slot.provider}) cooling down ({int(round(capped_sec))}s): {safe_reason}"
+        )
         if warning not in self.warnings:
             self.warnings.append(warning)
+
+    async def _sleep_with_hooks(self, delay: float, reason: str) -> None:
+        if delay <= 0.0:
+            return
+        if self._wait_start_cb is not None:
+            self._wait_start_cb(delay, reason)
+        try:
+            await self.router._sleep_fn(delay)
+        finally:
+            if self._wait_end_cb is not None:
+                self._wait_end_cb()
 
     async def generate_json(
         self,
@@ -244,11 +366,12 @@ class LLMRouterSession:
     ) -> tuple[ModelT, str, AIProviderType, str]:
         attempt_errors: list[str] = []
         eligible_found = False
+        saw_payload_too_large = False
 
         for slot in self.settings.sorted_ai_slots():
             if not self._slot_is_configured(slot):
                 continue
-            if slot.id in self.cooled_down_slots:
+            if self.is_slot_cooling_down(slot.id):
                 continue
 
             model_hint = self._default_model(slot)
@@ -270,25 +393,47 @@ class LLMRouterSession:
                     continue
 
             eligible_found = True
-            try:
-                raw_text, used_model = await self.router._call_slot(
-                    slot=slot,
-                    model_override=model_hint or None,
-                    prompt=prompt,
-                    system_instruction=system_instruction,
-                    response_model=response_model if slot.provider == "gemini" else None,
-                    schema_json=schema_json,
-                    images=images,
-                    session_models=self.resolved_models,
-                )
-                payload = _extract_json_payload(raw_text)
-                parsed = response_model.model_validate(payload)
-                self.resolved_models[slot.id] = used_model
-                return parsed, slot.id, slot.provider, used_model
-            except Exception as exc:
-                safe_err = _scrub_secret(format_exception_message(exc), slot.api_key)
-                self.mark_cooldown(slot, safe_err)
-                attempt_errors.append(f"{slot.id}: {safe_err}")
+            backoff_delays = GEMINI_503_BACKOFF_SECONDS if slot.provider == "gemini" else ()
+            max_slot_attempts = 1 + len(backoff_delays)
+
+            for attempt_idx in range(max_slot_attempts):
+                try:
+                    raw_text, used_model = await self.router._call_slot(
+                        slot=slot,
+                        model_override=model_hint or None,
+                        prompt=prompt,
+                        system_instruction=system_instruction,
+                        response_model=response_model if slot.provider == "gemini" else None,
+                        schema_json=schema_json,
+                        images=images,
+                        session_models=self.resolved_models,
+                    )
+                    payload = _extract_json_payload(raw_text)
+                    parsed = response_model.model_validate(payload)
+                    self.resolved_models[slot.id] = used_model
+                    return parsed, slot.id, slot.provider, used_model
+                except Exception as exc:
+                    if (
+                        slot.provider == "gemini"
+                        and attempt_idx < len(backoff_delays)
+                        and _is_gemini_503_error(exc)
+                    ):
+                        delay = backoff_delays[attempt_idx]
+                        await self._sleep_with_hooks(
+                            delay,
+                            f"{slot.name} temporarily unavailable (503); retrying in {int(delay)}s...",
+                        )
+                        continue
+
+                    safe_err = _scrub_secret(format_exception_message(exc), slot.api_key)
+                    if _is_payload_too_large_error(exc):
+                        saw_payload_too_large = True
+                        attempt_errors.append(f"{slot.id}: {safe_err}")
+                        break
+
+                    self.mark_cooldown(slot, safe_err)
+                    attempt_errors.append(f"{slot.id}: {safe_err}")
+                    break
 
         if require_vision and not eligible_found and not attempt_errors:
             raise NoVisionSlotAvailableError(
@@ -296,6 +441,8 @@ class LLMRouterSession:
                 warnings=self.warnings,
             )
         summary = "; ".join(attempt_errors) if attempt_errors else "No enabled AI provider slot configured."
+        if saw_payload_too_large:
+            raise PayloadTooLargeError(summary, warnings=self.warnings)
         raise LLMRouterError(summary, warnings=self.warnings)
 
 
@@ -312,11 +459,17 @@ class LLMRouter:
         *,
         http_client: Optional[httpx.AsyncClient] = None,
         gemini_client_factory: Optional[Callable[[str], Any]] = None,
+        sleep_fn: Optional[Callable[[float], Awaitable[None]]] = None,
+        clock_fn: Optional[Callable[[], float]] = None,
+        slot_cooldown_sec: float = MAX_SLOT_COOLDOWN_SEC,
         timeout_sec: float = 25.0,
     ) -> None:
         self.config = config
         self._http_client = http_client
         self._gemini_client_factory = gemini_client_factory
+        self._sleep_fn = sleep_fn or asyncio.sleep
+        self._clock_fn = clock_fn or time.monotonic
+        self._slot_cooldown_sec = min(MAX_SLOT_COOLDOWN_SEC, max(0.0, float(slot_cooldown_sec)))
         self._timeout_sec = timeout_sec
 
     def new_session(self, settings: StoredSettings) -> LLMRouterSession:
@@ -703,37 +856,46 @@ class LLMRouter:
         if extra_headers:
             headers.update(extra_headers)
 
-        payload: dict[str, Any] = {
-            "model": model_name,
-            "messages": messages,
-            "temperature": 0.2,
-            "response_format": {"type": "json_object"},
-        }
-
         client, owns_client = await self._get_http_client(timeout)
         try:
-            response = await client.post(url, headers=headers, json=payload)
-            if response.status_code == 400 and "response_format" in response.text.lower():
-                # Some providers/models reject json_object response_format; retry once without it.
-                payload.pop("response_format", None)
+            for retry_idx in range(2):
+                req_messages = list(messages)
+                if retry_idx == 1:
+                    req_messages.append(
+                        {
+                            "role": "user",
+                            "content": "Return ONLY a valid raw JSON object with no markdown fences, no commentary, and no <think> tags.",
+                        }
+                    )
+                payload: dict[str, Any] = {
+                    "model": model_name,
+                    "messages": req_messages,
+                    "temperature": 0.2,
+                    "response_format": {"type": "json_object"},
+                }
                 response = await client.post(url, headers=headers, json=payload)
-            response.raise_for_status()
-            data = response.json()
+                if response.status_code == 400 and "response_format" in response.text.lower():
+                    # Some providers/models reject json_object response_format; retry once without it.
+                    payload.pop("response_format", None)
+                    response = await client.post(url, headers=headers, json=payload)
+                response.raise_for_status()
+                data = response.json()
+
+                choices = data.get("choices") or []
+                if not choices or not isinstance(choices[0], dict):
+                    if retry_idx == 0:
+                        continue
+                    raise RuntimeError("OpenAI-compatible provider returned no choices.")
+                content = _extract_openai_message_text(choices[0])
+                if content:
+                    return content
+                if retry_idx == 1:
+                    raise RuntimeError("OpenAI-compatible provider returned empty content.")
         finally:
             if owns_client:
                 await client.aclose()
 
-        choices = data.get("choices") or []
-        if not choices or not isinstance(choices[0], dict):
-            raise RuntimeError("OpenAI-compatible provider returned no choices.")
-        message = choices[0].get("message") or {}
-        content = message.get("content")
-        if isinstance(content, list):
-            parts = [str(part.get("text") or "") for part in content if isinstance(part, dict)]
-            content = "\n".join(p for p in parts if p)
-        if not isinstance(content, str) or not content.strip():
-            raise RuntimeError("OpenAI-compatible provider returned empty content.")
-        return content
+        raise RuntimeError("OpenAI-compatible provider returned empty content.")
 
     async def _call_ollama_chat(
         self,

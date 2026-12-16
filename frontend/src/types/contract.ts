@@ -259,6 +259,9 @@ export interface JobStatus {
   status: JobState;
   current_step: PipelineStepName | null;
   progress_percent: number;
+  eta_seconds?: number | null;
+  stage_completed?: number | null;
+  stage_total?: number | null;
   message: string;
   steps: JobStepProgress[];
   settings: GenerationSettings;
@@ -305,6 +308,7 @@ export interface ExportStatus {
   black_filler_count: number;
   progress_percent: number;
   eta_sec: number | null;
+  eta_seconds?: number | null;
   current_scene_id: string | null;
   active_encoder: string | null;
   encoder_rankings: string[];

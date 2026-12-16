@@ -110,7 +110,7 @@ def encoder_quality_args(encoder: str) -> list[str]:
     if encoder == "libx264":
         return ["-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p"]
     if encoder == "h264_nvenc":
-        return ["-preset", "p4", "-cq", "23", "-pix_fmt", "yuv420p"]
+        return ["-preset", "p4", "-rc", "vbr", "-cq", "23", "-b:v", "0", "-pix_fmt", "yuv420p"]
     if encoder == "h264_qsv":
         return ["-preset", "veryfast", "-global_quality", "23", "-pix_fmt", "nv12"]
     if encoder == "h264_videotoolbox":
@@ -325,7 +325,8 @@ def benchmark_h264_encoders(
 
     ffmpeg_version = health.version or "unknown"
     cpu_sig = cpu_signature()
-    cache_key = f"{ffmpeg_version}|{cpu_sig}|threads1={health.safe_single_thread}"
+    enc_sig = ",".join(sorted(health.available_h264_encoders))
+    cache_key = f"v2|{ffmpeg_version}|{cpu_sig}|threads1={health.safe_single_thread}|enc={enc_sig}"
     now = datetime.now(timezone.utc)
 
     if not force and config.ffmpeg_cache_file.exists():
@@ -359,10 +360,10 @@ def benchmark_h264_encoders(
                 "-f",
                 "lavfi",
                 "-i",
-                "testsrc2=size=640x360:rate=30:duration=3",
-                *encoder_quality_args(encoder),
+                "testsrc2=size=1280x720:rate=30:duration=3",
                 "-c:v",
                 encoder,
+                *encoder_quality_args(encoder),
             ]
             if health.safe_single_thread:
                 cmd.extend(["-threads", "1"])
@@ -379,7 +380,7 @@ def benchmark_h264_encoders(
 
             is_hw = encoder in HARDWARE_ENCODERS
             clips_per_sec = round(1.0 / elapsed, 4)
-            effective_score = round(clips_per_sec * (1.15 if is_hw else 1.0), 4)
+            effective_score = round(clips_per_sec * (1.35 if is_hw else 1.0), 4)
             rankings.append(
                 EncoderBenchmarkEntry(
                     encoder=encoder,

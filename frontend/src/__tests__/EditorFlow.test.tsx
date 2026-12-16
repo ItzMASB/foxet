@@ -376,8 +376,126 @@ describe("EditorScreen swap, auto-save before Export, cancel, and Build ZIP", ()
     expect(banner).toHaveTextContent(/Coverr quota paused/i);
 
     expect(screen.getByText("Theme: orbital pioneer missions")).toBeInTheDocument();
-    expect(screen.getByText("Scoring: AI Vision")).toBeInTheDocument();
+    expect(screen.getByText("Scoring: Best (AI Vision)")).toBeInTheDocument();
     expect(screen.getByText("Videos by Coverr")).toBeInTheDocument();
     expect(screen.getByText(/Low visual confidence; confirm framing/i)).toBeInTheDocument();
+  });
+
+  it("paginates 95-scene timelines by 40 scenes cleanly while preserving total counts", async () => {
+    const base = makeTimeline();
+    const baseClip = makeClip("pixabay", "500", 0.85, "video");
+    const longTimeline: Timeline = {
+      ...base,
+      scenes: Array.from({ length: 95 }, (_, idx) => ({
+        id: `scene_${String(idx + 1).padStart(3, "0")}`,
+        index: idx,
+        start_sec: idx * 3,
+        end_sec: (idx + 1) * 3,
+        duration_sec: 3,
+        is_hook: idx < 5,
+        spoken_line: `Longform line number ${idx + 1}.`,
+        words: [],
+        visual_query: "deep space galaxy",
+        visual_query_source: "gemini",
+        visual_keywords: ["deep", "space"],
+        prefers_real_photo: false,
+        entity_focus: null,
+        selected_clip: baseClip,
+        alternates: [],
+        match_score: 0.85,
+        source_attribution: baseClip.attribution,
+        needs_review: false,
+      })),
+    };
+
+    const user = userEvent.setup();
+    render(
+      <EditorScreen
+        timeline={longTimeline}
+        onTimelineUpdated={vi.fn()}
+        onNotify={vi.fn()}
+      />
+    );
+
+    // Summary tile still reports all 95 clips globally
+    expect(screen.getByText("95")).toBeInTheDocument();
+    expect(screen.getByText("Showing 40 of 95 scenes")).toBeInTheDocument();
+    expect(screen.getByText(/Longform line number 40\./)).toBeInTheDocument();
+    expect(screen.queryByText(/Longform line number 41\./)).not.toBeInTheDocument();
+
+    await user.click(screen.getByText("Show 40 more"));
+    expect(screen.getByText("Showing 80 of 95 scenes")).toBeInTheDocument();
+    expect(screen.getByText(/Longform line number 80\./)).toBeInTheDocument();
+    expect(screen.queryByText(/Longform line number 81\./)).not.toBeInTheDocument();
+
+    await user.click(screen.getByText("Show all (95)"));
+    expect(screen.getByText(/Longform line number 95\./)).toBeInTheDocument();
+    expect(screen.queryByTestId("scene-pagination-bar")).not.toBeInTheDocument();
+  }, 15_000);
+
+  it("shows Estimating... during export warm-up and counts down when backend ETA is available", async () => {
+    const timeline = makeTimeline();
+    const startingExport: ExportStatus = {
+      export_id: "exp_eta",
+      project_id: timeline.project.id,
+      project_name: timeline.project.name,
+      status: "running",
+      resolution_preset: "1080p",
+      fps: 30,
+      total_clips: 2,
+      completed_clips: 0,
+      failed_clips: 0,
+      black_filler_count: 0,
+      progress_percent: 2,
+      eta_sec: null,
+      eta_seconds: null,
+      current_scene_id: "scene_001",
+      active_encoder: "libx264",
+      encoder_rankings: ["libx264"],
+      encoder_failures: {},
+      dropped_encoders: [],
+      output_dir: "/tmp/foxet/exports/exp_eta/output",
+      artifacts: [],
+      zip_ready: false,
+      zip_path: null,
+      warnings: [],
+      error: null,
+      created_at: "2026-12-15T18:05:00Z",
+      updated_at: "2026-12-15T18:05:01Z",
+      completed_at: null,
+    };
+
+    let pollIdx = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === `/api/projects/${timeline.project.id}/export` && init?.method === "POST") {
+        return jsonResponse({ export: startingExport }, 202);
+      }
+      if (url === "/api/exports/exp_eta") {
+        pollIdx += 1;
+        return jsonResponse({
+          ...startingExport,
+          completed_clips: 1,
+          progress_percent: 50,
+          eta_sec: 15.0,
+          eta_seconds: 15.0,
+          status: pollIdx >= 2 ? "completed" : "running",
+        });
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    });
+
+    const user = userEvent.setup();
+    render(
+      <EditorScreen
+        timeline={timeline}
+        onTimelineUpdated={vi.fn()}
+        onNotify={vi.fn()}
+      />
+    );
+
+    await user.click(screen.getByRole("button", { name: "Export" }));
+    expect(await screen.findByText("Estimating...")).toBeInTheDocument();
+    expect(await screen.findByText("ETA 15s", {}, { timeout: 3000 })).toBeInTheDocument();
   });
 });

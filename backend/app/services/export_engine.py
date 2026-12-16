@@ -27,6 +27,7 @@ from app.models.exports import (
     FFmpegHealthReport,
 )
 from app.models.timeline import MediaClip, Timeline
+from app.services.eta import StageEtaTracker
 from app.services.export_artifacts import (
     write_captions_srt,
     write_credits_txt,
@@ -164,6 +165,7 @@ class ExportManager:
             black_filler_count=0,
             progress_percent=0,
             eta_sec=None,
+            eta_seconds=None,
             output_dir=str(output_dir),
             artifacts=[],
             zip_ready=False,
@@ -353,7 +355,11 @@ class ExportManager:
                 1 for scene in timeline.scenes if scene.selected_clip is not None
             )
             rendered_real_clips = 0
-            clip_elapsed_samples: list[float] = []
+            eta_tracker = StageEtaTracker(
+                total_items=len(timeline.scenes),
+                alpha=0.3,
+                min_samples=3 if len(timeline.scenes) >= 6 else 2,
+            )
             warnings: list[str] = list(status.warnings)
 
             for idx, scene in enumerate(timeline.scenes):
@@ -387,7 +393,10 @@ class ExportManager:
                     projects_dir=self._config.projects_dir,
                 )
                 clip_elapsed = max(0.01, time.perf_counter() - t0)
-                clip_elapsed_samples.append(clip_elapsed)
+                eta_val = eta_tracker.record_completion(
+                    items=1,
+                    active_duration_sec=clip_elapsed,
+                )
 
                 clip_filenames.append(clip_rel_path)
                 used_clips_by_scene_id[scene.id] = outcome.used_clip
@@ -407,9 +416,8 @@ class ExportManager:
 
                 warnings.extend(outcome.warnings)
                 status.completed_clips = idx + 1
-                remaining_clips = max(0, status.total_clips - status.completed_clips)
-                avg_clip_sec = sum(clip_elapsed_samples) / len(clip_elapsed_samples)
-                status.eta_sec = round(remaining_clips * avg_clip_sec, 2)
+                status.eta_sec = eta_val
+                status.eta_seconds = eta_val
                 status.progress_percent = (
                     int(round((status.completed_clips / max(1, status.total_clips)) * 90))
                     if status.total_clips > 0
@@ -487,6 +495,7 @@ class ExportManager:
             status.current_scene_id = None
             status.progress_percent = 100
             status.eta_sec = 0.0
+            status.eta_seconds = 0.0
             status.artifacts = artifacts
             status.warnings = list(dict.fromkeys(warnings))
             status.updated_at = now

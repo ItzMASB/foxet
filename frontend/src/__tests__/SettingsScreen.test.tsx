@@ -436,7 +436,12 @@ describe("SettingsScreen 2-column page", () => {
     );
 
     // Save Visual Check & Real Photos toggles
-    await user.selectOptions(screen.getByLabelText("Visual scoring mode"), "full");
+    const visualSelect = screen.getByLabelText("Visual scoring mode") as HTMLSelectElement;
+    expect(
+      screen.getByRole("option", { name: "Best (AI Vision)" }),
+    ).toHaveAttribute("value", "full");
+    await user.selectOptions(visualSelect, "full");
+    expect(visualSelect.value).toBe("full");
     await user.click(screen.getByLabelText("AI clip verification (accuracy)"));
     await user.click(screen.getByRole("button", { name: "Save visual settings" }));
     await waitFor(() =>

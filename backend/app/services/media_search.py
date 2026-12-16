@@ -35,6 +35,7 @@ from app.services.coverr_provider import (
     CoverrQuotaExceededError,
     search_coverr,
 )
+from app.services.eta import StageEtaTracker
 from app.services.http_client import create_ipv4_async_client, format_exception_message
 from app.services.licensing import normalize_commercial_license
 from app.services.llm_router import LLMRouterSession
@@ -448,10 +449,13 @@ class MediaSearchService:
         story_theme: Optional[str] = None,
         router_session: Optional[LLMRouterSession] = None,
         cache_dir: Optional[Path] = None,
+        progress_callback: Optional[
+            Callable[[str, int, int, Optional[float], Optional[str]], None]
+        ] = None,
         _custom_search_mode: bool = False,
         _custom_max_results: int = 8,
     ) -> MediaSearchBatchResult:
-        """Query Coverr, Pixabay (multi-slot + 24h cache), and archival photo providers with video-first accuracy lock."""
+        """Query Coverr, Pixabay (multi-slot + 24h cache + window recovery), and real-photo archives."""
         coverr_key = (stored_settings.coverr_api_key or "").strip()
         active_pixabay_slots: list[StoredPixabayKeySlot] = stored_settings.active_pixabay_slots()
         smithsonian_key = (stored_settings.smithsonian_api_key or "").strip()
@@ -470,14 +474,17 @@ class MediaSearchService:
             scoring_mode = "lite"
         elif stored_settings.visual_scoring_mode is not None:
             scoring_mode = stored_settings.visual_scoring_mode
-        elif (
-            stored_settings.ai_clip_verification
-            and router_session is not None
-            and router_session.has_usable_vision_slots()
-        ):
-            scoring_mode = "gemini_vision"
         else:
             scoring_mode = self._default_visual_scoring_mode
+
+        vision_router_session = (
+            router_session
+            if (
+                router_session is not None
+                and (stored_settings.ai_clip_verification or scoring_mode == "gemini_vision")
+            )
+            else None
+        )
 
         any_real_photo_scene = enable_real_photos and (
             _custom_search_mode
@@ -514,6 +521,9 @@ class MediaSearchService:
         disabled_providers: set[MediaProvider] = set()
         auth_warned_providers: set[MediaProvider] = set()
         cooled_pixabay_slot_ids: set[str] = set()
+        permanent_disabled_pixabay_slot_ids: set[str] = set()
+        pixabay_slot_reset_at: dict[str, float] = {}
+        pixabay_wait_lock = asyncio.Lock()
         circuit_breaker = ProviderCircuitBreaker(max_connection_failures=2)
         providers_used: set[MediaProvider] = set()
         all_providers: tuple[MediaProvider, ...] = (
@@ -533,6 +543,21 @@ class MediaSearchService:
         pixabay_payload_cache: dict[str, asyncio.Future[Optional[dict[str, Any]]]] = {}
         # In-flight per-job query cache keyed by (provider, normalized_query, extra_key)
         query_cache: dict[tuple[MediaProvider, str, str], asyncio.Future[list[MediaClip]]] = {}
+        gather_tracker = StageEtaTracker(total_items=len(scenes))
+
+        def _on_pixabay_wait(wait_msg: str) -> None:
+            gather_tracker.pause()
+            if progress_callback is not None:
+                progress_callback(
+                    "gather",
+                    gather_tracker.completed_items,
+                    len(scenes),
+                    gather_tracker.eta_seconds(),
+                    wait_msg,
+                )
+
+        def _on_pixabay_resume() -> None:
+            gather_tracker.resume()
 
         async def _cached_call(
             provider: MediaProvider,
@@ -764,7 +789,8 @@ class MediaSearchService:
 
             # Conserve Pixabay quota: skip Pixabay when Coverr already returned enough qualifying HD videos unless forced.
             has_usable_pixabay_slot = any(
-                s.id not in cooled_pixabay_slot_ids for s in active_pixabay_slots
+                s.id not in permanent_disabled_pixabay_slot_ids
+                for s in active_pixabay_slots
             )
             has_cached_pixabay = (
                 PixabayDiskCache.normalize_query(stock_query) in pixabay_payload_cache
@@ -799,6 +825,11 @@ class MediaSearchService:
                                 disk_cache=pixabay_disk_cache,
                                 circuit_breaker=circuit_breaker,
                                 warnings=warnings,
+                                slot_reset_at=pixabay_slot_reset_at,
+                                permanent_disabled_slot_ids=permanent_disabled_pixabay_slot_ids,
+                                wait_lock=pixabay_wait_lock,
+                                on_rate_limit_wait=_on_pixabay_wait,
+                                on_rate_limit_resume=_on_pixabay_resume,
                             )
                         )
                         pixabay_payload_cache[normalized_q] = payload_future
@@ -904,7 +935,17 @@ class MediaSearchService:
                         if existing is None or clip.match_score > existing.match_score:
                             unique_by_id[clip.id] = clip
 
-            return scene.id, list(unique_by_id.values())
+            completed_clips = list(unique_by_id.values())
+            eta_sec = gather_tracker.record_completion(1)
+            if progress_callback is not None:
+                progress_callback(
+                    "gather",
+                    gather_tracker.completed_items,
+                    len(scenes),
+                    eta_sec,
+                    f"Searched media for {gather_tracker.completed_items}/{len(scenes)} scenes",
+                )
+            return scene.id, completed_clips
 
         async def _execute_searches(client: httpx.AsyncClient) -> dict[str, list[MediaClip]]:
             gathered = await asyncio.gather(
@@ -919,7 +960,16 @@ class MediaSearchService:
                 pools_by_scene_id=pools,
                 video_format=settings.format,
                 story_theme=story_theme,
-                router_session=router_session,
+                router_session=vision_router_session,
+                progress_callback=(
+                    (
+                        lambda c, t, eta, msg: progress_callback(
+                            "score", c, t, eta, msg
+                        )
+                    )
+                    if progress_callback is not None
+                    else None
+                ),
             )
             warnings.extend(judging_result.warnings)
             judged_pools = dict(judging_result.pools_by_scene_id)
@@ -1043,7 +1093,16 @@ class MediaSearchService:
                         pools_by_scene_id=fb_new_pools,
                         video_format=settings.format,
                         story_theme=story_theme,
-                        router_session=router_session,
+                        router_session=vision_router_session,
+                        progress_callback=(
+                            (
+                                lambda c, t, eta, msg: progress_callback(
+                                    "score", c, t, eta, msg
+                                )
+                            )
+                            if progress_callback is not None
+                            else None
+                        ),
                     )
                     warnings.extend(fb_judging.warnings)
                     for sid, new_scored in fb_judging.pools_by_scene_id.items():

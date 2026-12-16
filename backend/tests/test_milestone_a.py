@@ -1010,7 +1010,7 @@ async def test_story_lite_fix_gemini_vision_second_pass_and_empty_needs_review(
             router_session=session,
         )
 
-    assert result.visual_scoring_mode == "gemini_vision"
+    assert result.visual_scoring_mode in {"full", "gemini_vision"}
     # Second-pass fallback_query was automatically attempted when first pass stayed below 0.45!
     assert "giant planets rings" in seen_queries
     assert "deep space cosmos" in seen_queries

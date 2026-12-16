@@ -41,6 +41,7 @@ from app.services.media_search import MediaSearchService
 from app.services.pipeline import JobManager
 from app.services.story import StoryService
 from app.services.transcription import FasterWhisperTranscriber
+from app.services.visual_judge import VisualJudge
 from app.storage.project_store import ProjectStore
 from app.storage.settings_store import SettingsStore
 
@@ -93,6 +94,7 @@ def create_app(
     resolved_transcriber = transcriber or FasterWhisperTranscriber(resolved_config)
     resolved_story = story_service or StoryService(resolved_config, llm_router=resolved_router)
     resolved_media = media_search_service or MediaSearchService(
+        visual_judge=VisualJudge(local_vlm_url=resolved_config.local_vlm_url),
         default_visual_scoring_mode=resolved_config.visual_scoring_mode,  # type: ignore[arg-type]
         cache_dir=resolved_config.pixabay_cache_dir,
     )

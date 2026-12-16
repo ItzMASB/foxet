@@ -80,6 +80,7 @@ class ExportStatus(BaseModel):
     black_filler_count: int = Field(default=0, ge=0)
     progress_percent: int = Field(default=0, ge=0, le=100)
     eta_sec: Optional[float] = Field(default=None, ge=0.0)
+    eta_seconds: Optional[float] = Field(default=None, ge=0.0)
     current_scene_id: Optional[str] = None
     active_encoder: Optional[str] = None
     encoder_rankings: list[str] = Field(default_factory=list)

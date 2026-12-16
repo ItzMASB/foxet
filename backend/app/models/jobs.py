@@ -52,6 +52,9 @@ class JobStatus(BaseModel):
     status: JobState = "queued"
     current_step: Optional[PipelineStepName] = None
     progress_percent: int = Field(default=0, ge=0, le=100)
+    eta_seconds: Optional[float] = Field(default=None, ge=0.0)
+    stage_completed: Optional[int] = Field(default=None, ge=0)
+    stage_total: Optional[int] = Field(default=None, ge=0)
     message: str = "Queued"
     steps: list[JobStepProgress]
     settings: GenerationSettings

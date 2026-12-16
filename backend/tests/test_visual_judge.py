@@ -23,21 +23,21 @@ from app.services.visual_judge import VisualJudge, VisualScoringUnavailableError
 
 def test_settings_api_persists_visual_scoring_mode(api_client: TestClient) -> None:
     initial = api_client.get("/api/settings").json()
-    assert initial["visual_scoring_mode"] == "lite"
-    assert initial["default_visual_scoring_mode"] == "lite"
+    assert initial["visual_scoring_mode"] == "full"
+    assert initial["default_visual_scoring_mode"] == "full"
     assert initial["visual_scoring_mode_override"] is None
 
     updated = api_client.put(
         "/api/settings",
-        json={"visual_scoring_mode": "full"},
+        json={"visual_scoring_mode": "lite"},
     )
     assert updated.status_code == 200
-    assert updated.json()["visual_scoring_mode"] == "full"
-    assert updated.json()["visual_scoring_mode_override"] == "full"
+    assert updated.json()["visual_scoring_mode"] == "lite"
+    assert updated.json()["visual_scoring_mode_override"] == "lite"
 
     cleared = api_client.put("/api/settings", json={"visual_scoring_mode": ""})
     assert cleared.status_code == 200
-    assert cleared.json()["visual_scoring_mode"] == "lite"
+    assert cleared.json()["visual_scoring_mode"] == "full"
     assert cleared.json()["visual_scoring_mode_override"] is None
 
 

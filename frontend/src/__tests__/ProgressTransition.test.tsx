@@ -1,7 +1,8 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { ProgressScreen } from "../components/ProgressScreen";
+import { computeAnchoredEta } from "../hooks/useSmoothEta";
 import type { JobStatus, Timeline } from "../types/contract";
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -122,5 +123,67 @@ describe("ProgressScreen polling and Editor transition", () => {
       () => expect(onComplete).toHaveBeenCalledWith(completedTimeline),
       { timeout: 3000 }
     );
+  });
+
+  it("shows Estimating... when backend eta_seconds is null and counts down monotonically once ETA is reported", () => {
+    expect(computeAnchoredEta(null, 1000, 2000)).toBeNull();
+    expect(computeAnchoredEta(12, 1000, 1000)).toBe(12);
+    expect(computeAnchoredEta(12, 1000, 4000)).toBe(9);
+    expect(computeAnchoredEta(12, 1000, 20000)).toBe(0);
+
+    vi.useFakeTimers();
+    try {
+      const baseJob: JobStatus = {
+        job_id: "job_eta_1",
+        project_id: "proj_eta_1",
+        project_name: "ETA Demo",
+        status: "running",
+        current_step: "searching",
+        progress_percent: 55,
+        eta_seconds: null,
+        message: "Searching stock...",
+        steps: [
+          { name: "transcribing", label: "Transcribe", status: "completed", message: null, started_at: null, completed_at: null },
+          { name: "pacing", label: "Pace", status: "completed", message: null, started_at: null, completed_at: null },
+          { name: "understanding", label: "Understand", status: "completed", message: null, started_at: null, completed_at: null },
+          { name: "searching", label: "Search", status: "in_progress", message: null, started_at: null, completed_at: null },
+          { name: "assembling", label: "Assemble", status: "pending", message: null, started_at: null, completed_at: null },
+        ],
+        settings: { format: "16:9", pace: "balanced", hook: "punchy_30s" },
+        audio_filename: "voice.wav",
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+        completed_at: null,
+        error: null,
+        warnings: [],
+        timeline_ready: false,
+        timeline_url: null,
+      };
+
+      const { rerender } = render(
+        <ProgressScreen
+          initialJob={baseJob}
+          onComplete={vi.fn()}
+          onBackToCreate={vi.fn()}
+        />
+      );
+      expect(screen.getByText(/Estimating\.\.\./)).toBeInTheDocument();
+
+      rerender(
+        <ProgressScreen
+          initialJob={{ ...baseJob, eta_seconds: 12 }}
+          onComplete={vi.fn()}
+          onBackToCreate={vi.fn()}
+        />
+      );
+      expect(screen.getByText(/~12s left/)).toBeInTheDocument();
+
+      act(() => {
+        vi.advanceTimersByTime(3000);
+      });
+      expect(screen.getByText(/~9s left/)).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

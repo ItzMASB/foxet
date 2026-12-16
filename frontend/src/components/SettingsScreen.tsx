@@ -389,7 +389,7 @@ export function SettingsScreen({
   };
 
   const [scoringMode, setScoringMode] = useState<VisualScoringMode>(
-    settings?.visual_scoring_mode ?? "lite",
+    settings?.visual_scoring_mode ?? "full",
   );
   const [aiClipVerification, setAiClipVerification] = useState<boolean>(
     settings?.ai_clip_verification ?? true,
@@ -1866,10 +1866,10 @@ export function SettingsScreen({
                 }
                 className="glass-input mt-1.5 w-full px-3 py-2 text-sm font-medium"
               >
+                <option value="full">Best (AI Vision)</option>
                 <option value="gemini_vision">
                   AI Vision Verification (Gemini / Vision)
                 </option>
-                <option value="full">Local Visual Check (OpenCLIP)</option>
                 <option value="lite">Metadata Only (Lite)</option>
               </select>
             </div>

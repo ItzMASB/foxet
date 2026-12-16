@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -10,6 +11,9 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.config import ALLOWED_AUDIO_EXTENSIONS, AppConfig, WhisperRuntimeConfig
 from app.models.timeline import TimedWord
+from app.services.eta import StageEtaTracker
+
+logger = logging.getLogger("foxet.transcription")
 
 
 class TranscriptionError(RuntimeError):
@@ -26,6 +30,7 @@ class TranscriptResult(BaseModel):
     duration_sec: float = Field(..., gt=0.0)
     language: Optional[str] = None
     whisper_model: str
+    warnings: list[str] = Field(default_factory=list)
 
 
 def _looks_like_mp3(data: bytes) -> bool:
@@ -87,7 +92,7 @@ def _default_whisper_model_factory(
 
 
 class FasterWhisperTranscriber:
-    """Hardware-aware wrapper around faster-whisper with word_timestamps=True."""
+    """Hardware-aware wrapper around faster-whisper with automatic CUDA -> CPU fallback."""
 
     def __init__(
         self,
@@ -106,32 +111,110 @@ class FasterWhisperTranscriber:
             self._runtime = self._config.resolve_whisper_runtime()
         return self._runtime
 
-    def _get_or_load_model(self) -> Any:
+    def _get_or_load_model(self, runtime: Optional[WhisperRuntimeConfig] = None) -> Any:
         with self._lock:
-            if self._model is None:
-                runtime = self._config.resolve_whisper_runtime()
-                self._runtime = runtime
+            target_runtime = runtime or self._runtime or self._config.resolve_whisper_runtime()
+            if self._model is None or self._runtime != target_runtime:
+                self._runtime = target_runtime
                 self._model = self._model_factory(
                     self._config.whisper_model,
-                    device=runtime.device,
-                    compute_type=runtime.compute_type,
-                    cpu_threads=runtime.cpu_threads,
+                    device=target_runtime.device,
+                    compute_type=target_runtime.compute_type,
+                    cpu_threads=target_runtime.cpu_threads,
                 )
             return self._model
 
-    def transcribe(self, audio_path: Path) -> TranscriptResult:
+    def _build_attempt_runtimes(self) -> list[WhisperRuntimeConfig]:
+        primary = self._config.resolve_whisper_runtime()
+        attempts: list[WhisperRuntimeConfig] = [primary]
+        if primary.device == "cuda":
+            if primary.compute_type != "float16" and not (
+                self._config.whisper_compute_type or ""
+            ).strip():
+                attempts.append(
+                    WhisperRuntimeConfig(
+                        device="cuda",
+                        compute_type="float16",
+                        cpu_threads=primary.cpu_threads,
+                    )
+                )
+            attempts.append(
+                WhisperRuntimeConfig(
+                    device="cpu",
+                    compute_type="int8",
+                    cpu_threads=primary.cpu_threads,
+                )
+            )
+        return attempts
+
+    def transcribe(
+        self,
+        audio_path: Path,
+        *,
+        progress_callback: Optional[Callable[[int, int, Optional[float], Optional[str]], None]] = None,
+    ) -> TranscriptResult:
         """Transcribe an MP3/WAV file locally with word-level timestamps."""
         if not audio_path.exists():
             raise TranscriptionError(f"Audio file not found at {audio_path}.")
 
-        try:
-            model = self._get_or_load_model()
-            segments_iter, info = model.transcribe(str(audio_path), word_timestamps=True)
-            segments = list(segments_iter)
-        except TranscriptionError:
-            raise
-        except Exception as exc:
-            raise TranscriptionError(f"Local Whisper transcription failed: {exc}") from exc
+        attempt_runtimes = self._build_attempt_runtimes()
+        warnings: list[str] = []
+        segments: list[Any] = []
+        info: Any = None
+        last_exc: Optional[Exception] = None
+
+        for idx, runtime in enumerate(attempt_runtimes):
+            try:
+                model = self._get_or_load_model(runtime)
+                segments_iter, info = model.transcribe(str(audio_path), word_timestamps=True)
+                info_duration = float(getattr(info, "duration", 0.0) or 0.0)
+                total_sec_units = max(1, int(round(info_duration))) if info_duration > 0 else 0
+                eta_tracker = (
+                    StageEtaTracker(total_items=total_sec_units, min_samples=2)
+                    if total_sec_units > 0
+                    else None
+                )
+                last_reported_sec = 0
+                collected_segments: list[Any] = []
+                for seg in segments_iter:
+                    collected_segments.append(seg)
+                    if progress_callback is not None and eta_tracker is not None and total_sec_units > 0:
+                        seg_end = min(
+                            total_sec_units,
+                            max(last_reported_sec, int(round(float(getattr(seg, "end", 0.0) or 0.0)))),
+                        )
+                        if seg_end > last_reported_sec:
+                            delta_sec = seg_end - last_reported_sec
+                            last_reported_sec = seg_end
+                            eta_sec = eta_tracker.record_completion(delta_sec)
+                            progress_callback(
+                                eta_tracker.completed_items,
+                                total_sec_units,
+                                eta_sec,
+                                f"Transcribed {seg_end}s / {total_sec_units}s of voiceover...",
+                            )
+                segments = collected_segments
+                last_exc = None
+                break
+            except TranscriptionError:
+                raise
+            except Exception as exc:
+                last_exc = exc
+                with self._lock:
+                    self._model = None
+                if idx + 1 < len(attempt_runtimes):
+                    next_rt = attempt_runtimes[idx + 1]
+                    msg = (
+                        f"Whisper {runtime.device} ({runtime.compute_type}) failed ({exc}); "
+                        f"automatically falling back to {next_rt.device} ({next_rt.compute_type})."
+                    )
+                    logger.warning(msg)
+                    warnings.append(msg)
+                    continue
+                raise TranscriptionError(f"Local Whisper transcription failed: {exc}") from exc
+
+        if last_exc is not None:
+            raise TranscriptionError(f"Local Whisper transcription failed: {last_exc}") from last_exc
 
         words: list[TimedWord] = []
         segment_texts: list[str] = []
@@ -180,4 +263,5 @@ class FasterWhisperTranscriber:
             duration_sec=duration_sec,
             language=language,
             whisper_model=self._config.whisper_model,
+            warnings=list(dict.fromkeys(warnings)),
         )

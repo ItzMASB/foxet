@@ -20,13 +20,17 @@ import {
   startExport,
   uploadSceneClip,
 } from "../api/client";
+import { useSmoothEta } from "../hooks/useSmoothEta";
 import type {
   ExportStatus,
   MediaClip,
   ResolutionPreset,
   Timeline,
 } from "../types/contract";
+import { formatDurationShort } from "../utils/format";
 import { SceneCard } from "./SceneCard";
+
+const SCENES_PER_PAGE = 40;
 
 interface EditorScreenProps {
   timeline: Timeline;
@@ -42,12 +46,16 @@ export function EditorScreen({
   const [draft, setDraft] = useState<Timeline>(timeline);
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
   const [reviewFilterOnly, setReviewFilterOnly] = useState(false);
+  const [visibleCount, setVisibleCount] = useState(SCENES_PER_PAGE);
   const [savingEdits, setSavingEdits] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
 
   const [resolutionPreset, setResolutionPreset] =
     useState<ResolutionPreset>("1080p");
   const [exportStatus, setExportStatus] = useState<ExportStatus | null>(null);
+  const [exportEtaReceivedAt, setExportEtaReceivedAt] = useState<number | null>(
+    null,
+  );
   const [exportError, setExportError] = useState<string | null>(null);
   const [startingExport, setStartingExport] = useState(false);
   const [buildingZip, setBuildingZip] = useState(false);
@@ -57,7 +65,12 @@ export function EditorScreen({
     setDraft(timeline);
     setHasUnsavedChanges(false);
     setSaveError(null);
+    setVisibleCount(SCENES_PER_PAGE);
   }, [timeline]);
+
+  useEffect(() => {
+    setVisibleCount(SCENES_PER_PAGE);
+  }, [reviewFilterOnly]);
 
   useEffect(() => {
     if (
@@ -74,6 +87,8 @@ export function EditorScreen({
       try {
         const latest = await getExportStatus(exportStatus.export_id);
         if (!cancelled) {
+          const latestEta = latest.eta_seconds ?? latest.eta_sec ?? null;
+          setExportEtaReceivedAt(latestEta !== null ? Date.now() : null);
           setExportStatus(latest);
           setExportError(null);
         }
@@ -242,6 +257,8 @@ export function EditorScreen({
         resolution_preset: resolutionPreset,
         fps: 30,
       });
+      const initialEta = started.eta_seconds ?? started.eta_sec ?? null;
+      setExportEtaReceivedAt(initialEta !== null ? Date.now() : null);
       setExportStatus(started);
     } catch (err) {
       setExportError(
@@ -316,9 +333,17 @@ export function EditorScreen({
   const displayedScenes = reviewFilterOnly
     ? draft.scenes.filter((s) => s.needs_review)
     : draft.scenes;
+  const visibleScenes = displayedScenes.slice(0, visibleCount);
 
   const isExportActive =
     exportStatus?.status === "queued" || exportStatus?.status === "running";
+  const rawExportEta =
+    exportStatus?.eta_seconds ?? exportStatus?.eta_sec ?? null;
+  const smoothExportEta = useSmoothEta(
+    rawExportEta,
+    exportEtaReceivedAt,
+    Boolean(isExportActive),
+  );
 
   return (
     <div className="mx-auto grid max-w-6xl gap-6 lg:grid-cols-[340px_1fr] lg:items-start">
@@ -366,11 +391,10 @@ export function EditorScreen({
               )}
               <span className="rounded-full bg-slate-900/10 px-2.5 py-0.5 text-[11px] font-semibold text-slate-700 dark:bg-white/10 dark:text-slate-200">
                 Scoring:{" "}
-                {draft.metadata.visual_scoring_mode === "gemini_vision"
-                  ? "AI Vision"
-                  : draft.metadata.visual_scoring_mode === "full"
-                    ? "OpenCLIP"
-                    : "Lite"}
+                {draft.metadata.visual_scoring_mode === "full" ||
+                draft.metadata.visual_scoring_mode === "gemini_vision"
+                  ? "Best (AI Vision)"
+                  : "Lite"}
               </span>
             </div>
           </div>
@@ -532,8 +556,12 @@ export function EditorScreen({
                     {exportStatus.active_encoder ?? "benchmarking"}
                   </strong>
                 </span>
-                {isExportActive && exportStatus.eta_sec !== null && (
-                  <span>ETA {exportStatus.eta_sec.toFixed(1)}s</span>
+                {isExportActive && (
+                  <span>
+                    {smoothExportEta === null
+                      ? "Estimating..."
+                      : `ETA ${formatDurationShort(smoothExportEta)}`}
+                  </span>
                 )}
               </div>
 
@@ -635,18 +663,49 @@ export function EditorScreen({
             All scenes have been reviewed!
           </div>
         ) : (
-          displayedScenes.map((scene) => (
-            <SceneCard
-              key={scene.id}
-              projectId={draft.project.id}
-              scene={scene}
-              onSwapAlternate={handleSwapAlternate}
-              onChangeTrimStart={handleChangeTrimStart}
-              onClearNeedsReview={handleClearNeedsReview}
-              onSelectCustomCandidate={handleSelectCustomCandidate}
-              onUploadLocalClip={handleUploadLocalClip}
-            />
-          ))
+          <>
+            {visibleScenes.map((scene) => (
+              <SceneCard
+                key={scene.id}
+                projectId={draft.project.id}
+                scene={scene}
+                onSwapAlternate={handleSwapAlternate}
+                onChangeTrimStart={handleChangeTrimStart}
+                onClearNeedsReview={handleClearNeedsReview}
+                onSelectCustomCandidate={handleSelectCustomCandidate}
+                onUploadLocalClip={handleUploadLocalClip}
+              />
+            ))}
+            {displayedScenes.length > visibleScenes.length && (
+              <div
+                data-testid="scene-pagination-bar"
+                className="glass-card flex flex-wrap items-center justify-between gap-3 p-4"
+              >
+                <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
+                  Showing {visibleScenes.length} of {displayedScenes.length}{" "}
+                  scenes
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setVisibleCount((prev) => prev + SCENES_PER_PAGE)
+                    }
+                    className="rounded-xl border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 dark:border-white/15 dark:text-slate-200 dark:hover:bg-white/10"
+                  >
+                    Show {Math.min(SCENES_PER_PAGE, displayedScenes.length - visibleScenes.length)} more
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setVisibleCount(displayedScenes.length)}
+                    className="rounded-xl bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-800 hover:bg-amber-500/25 dark:text-amber-200"
+                  >
+                    Show all ({displayedScenes.length})
+                  </button>
+                </div>
+              </div>
+            )}
+          </>
         )}
       </div>
 

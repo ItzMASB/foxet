@@ -222,6 +222,40 @@ async def test_pixabay_slot(
             await client.aclose()
 
 
+def _has_reset_header(response: httpx.Response) -> bool:
+    return bool((response.headers.get("X-RateLimit-Reset") or "").strip())
+
+
+def _parse_rate_limit_reset(
+    response: httpx.Response,
+    *,
+    now_epoch: Optional[float] = None,
+    max_wait_sec: float = 65.0,
+) -> Optional[float]:
+    raw_reset = (response.headers.get("X-RateLimit-Reset") or "").strip()
+    if raw_reset:
+        try:
+            val = float(raw_reset)
+            if val > 0:
+                if val > 1_000_000_000:
+                    delta = val - (now_epoch if now_epoch is not None else time.time())
+                else:
+                    delta = val
+                return min(max_wait_sec, max(0.01, delta))
+        except ValueError:
+            pass
+
+    raw_retry = (response.headers.get("Retry-After") or "").strip()
+    if raw_retry:
+        try:
+            val = float(raw_retry)
+            if val >= 0:
+                return min(max_wait_sec, max(0.01, val))
+        except ValueError:
+            pass
+    return None
+
+
 async def fetch_pixabay_payload_with_failover(
     *,
     client: httpx.AsyncClient,
@@ -234,144 +268,268 @@ async def fetch_pixabay_payload_with_failover(
     disk_cache: Optional[PixabayDiskCache] = None,
     circuit_breaker: Optional[ProviderCircuitBreaker] = None,
     warnings: Optional[list[str]] = None,
+    slot_reset_at: Optional[dict[str, float]] = None,
+    permanent_disabled_slot_ids: Optional[set[str]] = None,
+    wait_lock: Optional[asyncio.Lock] = None,
+    on_rate_limit_wait: Optional[Callable[[str], None]] = None,
+    on_rate_limit_resume: Optional[Callable[[], None]] = None,
+    clock_fn: Callable[[], float] = time.monotonic,
+    max_reset_wait_sec: float = 65.0,
+    max_rate_limit_waits: int = 2,
 ) -> Optional[dict[str, Any]]:
-    """Fetch Pixabay search JSON using the 24h local cache and automatic slot failover."""
+    """Fetch Pixabay search JSON using 24h cache, slot failover, and window reset recovery."""
     if disk_cache is not None:
         cached = disk_cache.get(query, media_type="video")
         if cached is not None:
             return cached
 
     ordered_slots = sorted(slots, key=lambda s: (s.priority, s.id))
-    candidate_slots = [
-        slot
-        for slot in ordered_slots
-        if slot.enabled
-        and slot.api_key
-        and slot.api_key.strip()
-        and slot.id not in cooled_slot_ids
-    ]
-    if not candidate_slots:
-        return None
-
-    last_error: Optional[str] = None
+    reset_map = slot_reset_at if slot_reset_at is not None else {}
+    perm_disabled = permanent_disabled_slot_ids if permanent_disabled_slot_ids is not None else set()
     attempts = max(1, max_attempts)
+    waits_done = 0
+    last_error: Optional[str] = None
+    wait_msg = "Waiting for Pixabay rate limit window to reset..."
 
-    for slot in candidate_slots:
-        if slot.id in cooled_slot_ids:
-            continue
-        api_key = (slot.api_key or "").strip()
-        if not api_key:
-            continue
+    def _prune_expired_resets() -> None:
+        now_mono = float(clock_fn())
+        expired_ids = [
+            sid
+            for sid, reset_ts in list(reset_map.items())
+            if reset_ts <= now_mono and sid not in perm_disabled
+        ]
+        for sid in expired_ids:
+            reset_map.pop(sid, None)
+            cooled_slot_ids.discard(sid)
 
-        has_fallback_slot = any(
-            other.id != slot.id and other.id not in cooled_slot_ids
-            for other in candidate_slots
-        )
+    def _candidate_slots() -> list[StoredPixabayKeySlot]:
+        return [
+            slot
+            for slot in ordered_slots
+            if slot.enabled
+            and slot.api_key
+            and slot.api_key.strip()
+            and slot.id not in perm_disabled
+            and slot.id not in cooled_slot_ids
+        ]
 
-        for attempt in range(attempts):
-            response: Optional[httpx.Response] = None
-            async with semaphore:
-                if circuit_breaker is not None and circuit_breaker.is_paused("pixabay"):
-                    raise ProviderPausedError("pixabay")
-                if slot.id in cooled_slot_ids:
-                    break
+    while True:
+        _prune_expired_resets()
+        candidate_slots = _candidate_slots()
+
+        if not candidate_slots:
+            retryable_slots = [
+                slot
+                for slot in ordered_slots
+                if slot.enabled
+                and slot.api_key
+                and slot.api_key.strip()
+                and slot.id not in perm_disabled
+            ]
+            if not retryable_slots or waits_done >= max_rate_limit_waits:
+                return None
+
+            async def _wait_for_window() -> bool:
+                _prune_expired_resets()
+                if _candidate_slots():
+                    return True
+                now_mono = float(clock_fn())
+                default_wait = min(max_reset_wait_sec, 60.0)
+                earliest_reset = min(
+                    reset_map.get(slot.id, now_mono + default_wait)
+                    for slot in retryable_slots
+                )
+                wait_sec = max(0.01, min(earliest_reset - now_mono, max_reset_wait_sec))
+                if warnings is not None and wait_msg not in warnings:
+                    warnings.append(wait_msg)
+                if on_rate_limit_wait is not None:
+                    on_rate_limit_wait(wait_msg)
                 try:
-                    response = await client.get(
-                        PIXABAY_SEARCH_URL,
-                        params={
-                            "key": api_key,
-                            "q": query,
-                            "per_page": 12,
-                            "video_type": "film",
-                            "safesearch": "true",
-                        },
-                        headers={"User-Agent": FOXET_USER_AGENT},
-                        follow_redirects=True,
-                    )
-                except httpx.HTTPError as exc:
-                    err_text = _redact_secret(format_exception_message(exc), api_key)
-                    if is_dns_or_connect_error(exc):
-                        if circuit_breaker is not None:
-                            circuit_breaker.record_connection_failure(
-                                "pixabay", f"pixabay network error: {err_text}"
-                            )
-                        raise ProviderConnectionError(
-                            "pixabay", f"pixabay network error: {err_text}"
-                        ) from exc
-                    last_error = f"{slot.name} network error: {err_text}"
+                    await sleep_fn(wait_sec)
+                finally:
+                    if on_rate_limit_resume is not None:
+                        on_rate_limit_resume()
+                _prune_expired_resets()
+                # Support fake clocks in unit tests where mock sleep does not advance time.monotonic().
+                if not _candidate_slots():
+                    threshold = earliest_reset + 0.05
+                    for slot in retryable_slots:
+                        if reset_map.get(slot.id, earliest_reset) <= threshold:
+                            reset_map.pop(slot.id, None)
+                            cooled_slot_ids.discard(slot.id)
+                return bool(_candidate_slots())
 
-            if response is None:
-                if attempt + 1 < attempts:
-                    await sleep_fn(_parse_retry_after(None, attempt))
-                    continue
-                if warnings is not None and last_error:
-                    warnings.append(last_error)
-                break
+            if wait_lock is not None:
+                async with wait_lock:
+                    recovered = await _wait_for_window()
+            else:
+                recovered = await _wait_for_window()
 
-            if response.status_code == 200:
-                payload = response.json()
-                if isinstance(payload, dict) and disk_cache is not None:
-                    disk_cache.put(query, payload, media_type="video")
-                if _rate_limit_exhausted(response):
-                    cooled_slot_ids.add(slot.id)
-                    if warnings is not None:
-                        note = (
-                            f"{slot.name} quota exhausted (X-RateLimit-Remaining: 0); failing over to next slot."
-                            if has_fallback_slot
-                            else f"{slot.name} quota exhausted (X-RateLimit-Remaining: 0); paused for remaining queries."
+            waits_done += 1
+            if not recovered:
+                return None
+            continue
+
+        all_rate_limited = True
+        for slot in candidate_slots:
+            if slot.id in cooled_slot_ids or slot.id in perm_disabled:
+                continue
+            api_key = (slot.api_key or "").strip()
+            if not api_key:
+                continue
+
+            has_fallback_slot = any(
+                other.id != slot.id
+                and other.id not in cooled_slot_ids
+                and other.id not in perm_disabled
+                for other in candidate_slots
+            )
+
+            for attempt in range(attempts):
+                response: Optional[httpx.Response] = None
+                async with semaphore:
+                    if circuit_breaker is not None and circuit_breaker.is_paused("pixabay"):
+                        raise ProviderPausedError("pixabay")
+                    if slot.id in cooled_slot_ids or slot.id in perm_disabled:
+                        break
+                    try:
+                        response = await client.get(
+                            PIXABAY_SEARCH_URL,
+                            params={
+                                "key": api_key,
+                                "q": query,
+                                "per_page": 12,
+                                "video_type": "film",
+                                "safesearch": "true",
+                            },
+                            headers={"User-Agent": FOXET_USER_AGENT},
+                            follow_redirects=True,
                         )
-                        warnings.append(note)
-                return payload if isinstance(payload, dict) else {"hits": []}
+                    except httpx.HTTPError as exc:
+                        err_text = _redact_secret(format_exception_message(exc), api_key)
+                        if is_dns_or_connect_error(exc):
+                            if circuit_breaker is not None:
+                                circuit_breaker.record_connection_failure(
+                                    "pixabay", f"pixabay network error: {err_text}"
+                                )
+                            raise ProviderConnectionError(
+                                "pixabay", f"pixabay network error: {err_text}"
+                            ) from exc
+                        last_error = f"{slot.name} network error: {err_text}"
 
-            if response.status_code in (400, 401, 403):
-                cooled_slot_ids.add(slot.id)
-                if warnings is not None:
-                    msg = (
-                        f"{slot.name} rejected API key (HTTP {response.status_code}); failing over to next slot."
-                        if has_fallback_slot
-                        else f"{slot.name} rejected API key (HTTP {response.status_code})."
-                    )
-                    warnings.append(msg)
-                break
+                if response is None:
+                    all_rate_limited = False
+                    if attempt + 1 < attempts:
+                        await sleep_fn(_parse_retry_after(None, attempt))
+                        continue
+                    if warnings is not None and last_error:
+                        warnings.append(last_error)
+                    break
 
-            if response.status_code == 429 or _rate_limit_exhausted(response):
-                if has_fallback_slot:
+                if response.status_code == 200:
+                    payload = response.json()
+                    if isinstance(payload, dict) and disk_cache is not None:
+                        disk_cache.put(query, payload, media_type="video")
+                    if _rate_limit_exhausted(response):
+                        reset_sec = (
+                            _parse_rate_limit_reset(response, max_wait_sec=max_reset_wait_sec)
+                            or min(max_reset_wait_sec, 60.0)
+                        )
+                        cooled_slot_ids.add(slot.id)
+                        reset_map[slot.id] = float(clock_fn()) + reset_sec
+                        if warnings is not None:
+                            note = (
+                                f"{slot.name} quota exhausted (X-RateLimit-Remaining: 0); failing over to next slot."
+                                if has_fallback_slot
+                                else f"{slot.name} quota exhausted (X-RateLimit-Remaining: 0); paused until rate limit resets."
+                            )
+                            warnings.append(note)
+                    return payload if isinstance(payload, dict) else {"hits": []}
+
+                if response.status_code in (400, 401, 403):
+                    all_rate_limited = False
                     cooled_slot_ids.add(slot.id)
+                    perm_disabled.add(slot.id)
+                    if warnings is not None:
+                        msg = (
+                            f"{slot.name} rejected API key (HTTP {response.status_code}); failing over to next slot."
+                            if has_fallback_slot
+                            else f"{slot.name} rejected API key (HTTP {response.status_code})."
+                        )
+                        warnings.append(msg)
+                    break
+
+                if response.status_code == 429 or _rate_limit_exhausted(response):
+                    reset_sec = _parse_rate_limit_reset(
+                        response, max_wait_sec=max_reset_wait_sec
+                    )
+                    if has_fallback_slot:
+                        cooled_slot_ids.add(slot.id)
+                        reset_map[slot.id] = float(clock_fn()) + (
+                            reset_sec if reset_sec is not None else min(max_reset_wait_sec, 60.0)
+                        )
+                        if warnings is not None:
+                            warnings.append(
+                                f"{slot.name} rate limited (HTTP {response.status_code}); failing over to next Pixabay key."
+                            )
+                        break
+
+                    if attempt + 1 < attempts:
+                        if _has_reset_header(response) and reset_sec is not None:
+                            if warnings is not None and wait_msg not in warnings:
+                                warnings.append(wait_msg)
+                            if on_rate_limit_wait is not None:
+                                on_rate_limit_wait(wait_msg)
+                            try:
+                                await sleep_fn(reset_sec)
+                            finally:
+                                if on_rate_limit_resume is not None:
+                                    on_rate_limit_resume()
+                            waits_done += 1
+                        else:
+                            delay = _parse_retry_after(
+                                response.headers.get("Retry-After"), attempt
+                            )
+                            await sleep_fn(delay)
+                        continue
+
+                    cooldown = reset_sec if reset_sec is not None else min(max_reset_wait_sec, 60.0)
+                    cooled_slot_ids.add(slot.id)
+                    reset_map[slot.id] = float(clock_fn()) + cooldown
                     if warnings is not None:
                         warnings.append(
-                            f"{slot.name} rate limited (HTTP {response.status_code}); failing over to next Pixabay key."
+                            f"{slot.name} rate limited (HTTP {response.status_code}); waiting for reset window."
                         )
                     break
-                if attempt + 1 < attempts:
-                    delay = _parse_retry_after(response.headers.get("Retry-After"), attempt)
-                    await sleep_fn(delay)
-                    continue
-                cooled_slot_ids.add(slot.id)
+
+                all_rate_limited = False
+                if response.status_code == 503 or response.status_code >= 500:
+                    last_error = f"{slot.name} unavailable (HTTP {response.status_code})."
+                    if attempt + 1 < attempts and not (has_fallback_slot and attempt >= 0):
+                        delay = _parse_retry_after(response.headers.get("Retry-After"), attempt)
+                        await sleep_fn(delay)
+                        continue
+                    cooled_slot_ids.add(slot.id)
+                    perm_disabled.add(slot.id)
+                    if warnings is not None:
+                        msg = (
+                            f"{slot.name} server error (HTTP {response.status_code}); failing over to next Pixabay key."
+                            if has_fallback_slot
+                            else f"{slot.name} failed (HTTP {response.status_code})."
+                        )
+                        warnings.append(msg)
+                    break
+
+                body_text = _redact_secret(response.text[:160], api_key)
                 if warnings is not None:
                     warnings.append(
-                        f"{slot.name} rate limited (HTTP {response.status_code}); paused for this job."
+                        f"{slot.name} search failed (HTTP {response.status_code}): {body_text}"
                     )
                 break
 
-            if response.status_code == 503 or response.status_code >= 500:
-                last_error = f"{slot.name} unavailable (HTTP {response.status_code})."
-                if attempt + 1 < attempts and not (has_fallback_slot and attempt >= 0):
-                    delay = _parse_retry_after(response.headers.get("Retry-After"), attempt)
-                    await sleep_fn(delay)
-                    continue
-                cooled_slot_ids.add(slot.id)
-                if warnings is not None:
-                    msg = (
-                        f"{slot.name} server error (HTTP {response.status_code}); failing over to next Pixabay key."
-                        if has_fallback_slot
-                        else f"{slot.name} failed (HTTP {response.status_code})."
-                    )
-                    warnings.append(msg)
-                break
+        if not all_rate_limited or waits_done >= max_rate_limit_waits:
+            return None
+        # Continue outer while-True loop only if all usable slots are waiting on reset window.
+        if _candidate_slots():
+            return None
 
-            body_text = _redact_secret(response.text[:160], api_key)
-            if warnings is not None:
-                warnings.append(f"{slot.name} search failed (HTTP {response.status_code}): {body_text}")
-            break
-
-    return None
