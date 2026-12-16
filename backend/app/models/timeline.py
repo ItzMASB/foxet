@@ -21,6 +21,7 @@ MediaProvider = Literal[
     "nasa",
     "smithsonian",
     "europeana",
+    "local",
     "pexels",
 ]
 MediaType = Literal["video", "image"]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -129,15 +130,42 @@ def preprocess_image_to_rgb_png(
     return output_png_path, orig_w, orig_h
 
 
+_LOCAL_MEDIA_PATH_RE = re.compile(
+    r"^/api/projects/(?P<project_id>[A-Za-z0-9][A-Za-z0-9._-]{0,127})/media/(?P<filename>[A-Za-z0-9][A-Za-z0-9._-]{0,160})$"
+)
+
+
 async def download_asset(
     url: str,
     dest_path: Path,
     *,
     http_client: Optional[httpx.AsyncClient] = None,
+    projects_dir: Optional[Path] = None,
 ) -> Path:
-    """Download a winning media asset via http(s) with Wikimedia-compliant UA or copy a local file:// asset."""
+    """Download a winning media asset via http(s) or copy a local file:// or project-local clip."""
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     parsed = urlparse(url)
+
+    local_match = _LOCAL_MEDIA_PATH_RE.fullmatch(parsed.path or "")
+    if (
+        (
+            not parsed.scheme
+            or (
+                parsed.scheme in {"http", "https"}
+                and (parsed.hostname or "").lower() in {"127.0.0.1", "localhost"}
+            )
+        )
+        and local_match
+        and projects_dir is not None
+    ):
+        proj_id = local_match.group("project_id")
+        filename = local_match.group("filename")
+        candidate = (projects_dir / proj_id / "media" / filename).resolve()
+        proj_media_root = (projects_dir / proj_id / "media").resolve()
+        if not candidate.is_relative_to(proj_media_root) or not candidate.is_file():
+            raise FileNotFoundError(f"Local uploaded project clip not found: {url}")
+        await asyncio.to_thread(shutil.copyfile, candidate, dest_path)
+        return dest_path
 
     if parsed.scheme == "file":
         src_path = Path(unquote(parsed.path))
@@ -446,6 +474,7 @@ async def render_scene_clip(
     cancel_event: Optional[asyncio.Event] = None,
     register_process: Optional[Callable[[Optional[asyncio.subprocess.Process]], None]] = None,
     coverr_api_key: str = "",
+    projects_dir: Optional[Path] = None,
 ) -> ClipRenderOutcome:
     """Download, encode, and verify one scene clip, retrying HD thumbnails & alternates before black filler."""
     width, height = target_dimensions(video_format, resolution_preset)
@@ -504,7 +533,12 @@ async def render_scene_clip(
             prep_png_path = work_dir / f"{scene.id}_cand{candidate_idx}_{attempt_idx}_prep.png"
 
             try:
-                await download_asset(asset_url, raw_download_path, http_client=http_client)
+                await download_asset(
+                    asset_url,
+                    raw_download_path,
+                    http_client=http_client,
+                    projects_dir=projects_dir,
+                )
                 effective_input = raw_download_path
                 if as_image:
                     _, img_w, img_h = await asyncio.to_thread(

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import io
+import json
 import platform
-import re
+import zipfile
 from datetime import datetime, timezone
-from typing import Optional
-from urllib.parse import quote
+from pathlib import Path
+from typing import Any, Optional
 
 from app import __version__ as FOXET_VERSION
 from app.config import TIMELINE_SCHEMA_VERSION, AppConfig
@@ -19,34 +21,14 @@ from app.models.projects import (
 )
 from app.models.settings import StoredSettings
 from app.services.export_engine import ExportManager
+from app.services.logging_setup import scrub_text_with_secrets
 from app.storage.project_store import ProjectStore
 from app.storage.settings_store import SettingsStore
-
-_URL_SECRET_RE = re.compile(
-    r"([?&](?:key|api_key|apikey|wskey|token|access_token)=)[^&\s\"']+",
-    re.IGNORECASE,
-)
-_HEADER_SECRET_RE = re.compile(
-    r"((?:Authorization|X-API-Key|x-goog-api-key)\s*:\s*)[^\r\n]+",
-    re.IGNORECASE,
-)
 
 
 def scrub_secrets(text: str, stored: StoredSettings) -> str:
     """Remove all stored media and AI API keys and URL/header secrets from diagnostics text."""
-    if not text:
-        return text
-
-    cleaned = text
-    for secret in stored.all_secret_values():
-        cleaned = cleaned.replace(secret, "[REDACTED]")
-        encoded = quote(secret, safe="")
-        if encoded != secret:
-            cleaned = cleaned.replace(encoded, "[REDACTED]")
-
-    cleaned = _URL_SECRET_RE.sub(r"\1[REDACTED]", cleaned)
-    cleaned = _HEADER_SECRET_RE.sub(r"\1[REDACTED]", cleaned)
-    return cleaned
+    return scrub_text_with_secrets(text, stored.all_secret_values())
 
 
 def _scrub_optional(text: Optional[str], stored: StoredSettings) -> Optional[str]:
@@ -217,3 +199,86 @@ async def build_sanitized_diagnostics(
         recent_exports=recent_exports,
         plain_text=plain_text,
     )
+
+
+def _read_scrubbed_log(path: Path, stored: StoredSettings, *, max_bytes: int = 2 * 1024 * 1024) -> Optional[str]:
+    if not path.is_file():
+        return None
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    if len(raw) > max_bytes:
+        raw = raw[-max_bytes:]
+    text = raw.decode("utf-8", errors="replace")
+    return scrub_secrets(text, stored)
+
+
+async def build_diagnostics_zip_bytes(
+    *,
+    config: AppConfig,
+    settings_store: SettingsStore,
+    project_store: ProjectStore,
+    export_manager: ExportManager,
+) -> tuple[str, bytes]:
+    """Build an in-memory ZIP containing scrubbed logs, summary JSON, FFmpeg health, and failed job summaries."""
+    stored = settings_store.load()
+    report = await build_sanitized_diagnostics(
+        config=config,
+        settings_store=settings_store,
+        project_store=project_store,
+        export_manager=export_manager,
+    )
+    failed_jobs = [job.model_dump(mode="json") for job in report.recent_jobs if job.status == "failed"]
+    provider_summary = {
+        "gemini": {
+            "configured": report.settings_summary.gemini_configured,
+            "enabled": any(s.enabled and s.provider == "gemini" for s in stored.ai_providers),
+        },
+        "pixabay": {
+            "configured": report.settings_summary.pixabay_configured,
+            "enabled": any(s.enabled and bool((s.api_key or "").strip()) for s in stored.pixabay_key_slots),
+        },
+        "coverr": {
+            "configured": report.settings_summary.coverr_configured,
+            "enabled": report.settings_summary.coverr_configured,
+        },
+        "wikipedia": {"configured": True, "enabled": stored.enable_real_photos},
+        "smithsonian": {"configured": report.settings_summary.smithsonian_configured},
+        "europeana": {"configured": report.settings_summary.europeana_configured},
+    }
+
+    summary_payload: dict[str, Any] = report.model_dump(mode="json")
+    summary_payload["provider_health_summary"] = provider_summary
+    summary_payload["failed_jobs"] = failed_jobs
+    summary_json = scrub_secrets(
+        json.dumps(summary_payload, indent=2) + "\n",
+        stored,
+    )
+
+    stamp = report.generated_at.strftime("%Y%m%d-%H%M%S")
+    zip_filename = f"foxet-diagnostics-{stamp}.zip"
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("summary.json", summary_json)
+        zf.writestr("diagnostics.txt", scrub_secrets(report.plain_text + "\n", stored))
+
+        # Include backend.log and rotated backups plus desktop.log when present.
+        log_candidates: list[Path] = []
+        if config.backend_log_file.is_file():
+            log_candidates.append(config.backend_log_file)
+        if config.logs_dir.is_dir():
+            for rotated in sorted(config.logs_dir.glob("backend.log.*")):
+                if rotated.is_file():
+                    log_candidates.append(rotated)
+        for log_path in log_candidates:
+            scrubbed_log = _read_scrubbed_log(log_path, stored)
+            if scrubbed_log is not None:
+                zf.writestr(f"logs/{log_path.name}", scrubbed_log)
+
+        desktop_log = _read_scrubbed_log(config.desktop_log_file, stored)
+        if desktop_log is not None:
+            zf.writestr("logs/desktop.log", desktop_log)
+
+    return zip_filename, buf.getvalue()

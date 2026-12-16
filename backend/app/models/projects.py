@@ -9,7 +9,14 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.models.exports import ExportState, FFmpegHealthReport
 from app.models.jobs import JobState
-from app.models.timeline import VideoFormat, VisualScoringMode
+from app.models.timeline import (
+    MediaClip,
+    MediaProvider,
+    Scene,
+    Timeline,
+    VideoFormat,
+    VisualScoringMode,
+)
 
 
 class ProjectSummary(BaseModel):
@@ -132,3 +139,69 @@ class DiagnosticsResponse(BaseModel):
     recent_jobs: list[DiagnosticsJobEntry] = Field(default_factory=list)
     recent_exports: list[DiagnosticsExportEntry] = Field(default_factory=list)
     plain_text: str
+
+
+ProviderHealthStatus = Literal["green", "amber", "red", "not_configured"]
+
+
+class ProviderHealthItem(BaseModel):
+    """Sanitized status pill entry for a stock, archive, or AI provider."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    name: str
+    status: ProviderHealthStatus
+    configured: bool
+    enabled: bool = True
+    latency_ms: Optional[int] = Field(default=None, ge=0)
+    message: str
+
+
+class ProvidersHealthResponse(BaseModel):
+    """Live/config health status summary across core Foxet providers."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    checked_at: datetime
+    live: bool = False
+    providers: list[ProviderHealthItem] = Field(default_factory=list)
+
+
+class SceneCustomSearchRequest(BaseModel):
+    """Query payload for POST /api/projects/{project_id}/scenes/{scene_id}/search."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    query: str = Field(..., min_length=1, max_length=200)
+
+    @field_validator("query")
+    @classmethod
+    def _validate_non_empty_query(cls, value: str) -> str:
+        trimmed = value.strip()
+        if not trimmed:
+            raise ValueError("Search query must not be empty.")
+        return trimmed
+
+
+class SceneCustomSearchResponse(BaseModel):
+    """Scored candidate clips returned by custom single-scene search."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    project_id: str
+    scene_id: str
+    query: str
+    candidates: list[MediaClip] = Field(default_factory=list)
+    providers_queried: list[MediaProvider] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class SceneUploadClipResponse(BaseModel):
+    """Response returned after attaching a local user clip to a scene."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    timeline: Timeline
+    scene: Scene
+    uploaded_clip: MediaClip

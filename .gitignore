@@ -20,3 +20,13 @@ frontend/.vite/
 .foxet-data/
 .DS_Store
 Thumbs.db
+
+# PyInstaller & Tauri desktop build artifacts
+backend/build/
+backend/dist/
+src-tauri/target/
+src-tauri/gen/
+src-tauri/resources/backend/*
+!src-tauri/resources/backend/.gitkeep
+src-tauri/resources/bin/*
+!src-tauri/resources/bin/.gitkeep

@@ -19,6 +19,7 @@ from app.config import (
     BENCHMARK_CACHE_TTL_SECONDS,
     AppConfig,
     detect_available_cpu_threads,
+    resolve_bundled_bin_dir,
 )
 from app.models.exports import (
     EncoderBenchmarkEntry,
@@ -57,19 +58,33 @@ def build_subprocess_kwargs(*, low_priority: bool = False) -> dict[str, Any]:
     return {}
 
 
+def _find_in_bin_dir(bin_dir: Optional[Path], base_name: str) -> Optional[str]:
+    if bin_dir is None:
+        return None
+    names = (f"{base_name}.exe", base_name) if sys.platform == "win32" else (base_name, f"{base_name}.exe")
+    for name in names:
+        candidate = bin_dir / name
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
 def resolve_ffmpeg_binaries(
     ffmpeg_bin: Optional[str] = None,
     ffprobe_bin: Optional[str] = None,
 ) -> tuple[Optional[str], Optional[str]]:
-    """Locate ffmpeg and ffprobe executables respecting optional env overrides."""
+    """Locate ffmpeg and ffprobe executables checking env overrides and bundled bin/ before PATH."""
+    bundled_dir = resolve_bundled_bin_dir()
     resolved_ffmpeg = (
         ffmpeg_bin
         or os.getenv("FOXET_FFMPEG_BIN")
+        or _find_in_bin_dir(bundled_dir, "ffmpeg")
         or shutil.which("ffmpeg")
     )
     resolved_ffprobe = (
         ffprobe_bin
         or os.getenv("FOXET_FFPROBE_BIN")
+        or _find_in_bin_dir(bundled_dir, "ffprobe")
         or shutil.which("ffprobe")
     )
     return resolved_ffmpeg, resolved_ffprobe

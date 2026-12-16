@@ -1,3 +1,4 @@
+import { resolveApiUrl } from "../lib/desktop";
 import type {
   ExportCreateResponse,
   ExportRequest,
@@ -5,12 +6,17 @@ import type {
   ExportZipResponse,
   FFmpegHealthReport,
   GenerationSettings,
+  HealthResponse,
   JobCreateResponse,
   JobStatus,
   ProjectDeleteResponse,
   ProjectListResponse,
   ProjectRenameRequest,
   ProjectSummary,
+  ProvidersHealthResponse,
+  SceneCustomSearchRequest,
+  SceneCustomSearchResponse,
+  SceneUploadClipResponse,
   SettingsResponse,
   SettingsUpdateRequest,
   TestAIProviderRequest,
@@ -32,8 +38,16 @@ async function parseErrorMessage(response: Response): Promise<string> {
   return `Request failed with HTTP ${response.status}`;
 }
 
+export async function getBackendHealth(): Promise<HealthResponse> {
+  const response = await fetch(resolveApiUrl("/api/health"));
+  if (!response.ok) {
+    throw new Error(await parseErrorMessage(response));
+  }
+  return (await response.json()) as HealthResponse;
+}
+
 export async function getSettings(): Promise<SettingsResponse> {
-  const response = await fetch("/api/settings");
+  const response = await fetch(resolveApiUrl("/api/settings"));
   if (!response.ok) {
     throw new Error(await parseErrorMessage(response));
   }
@@ -43,7 +57,7 @@ export async function getSettings(): Promise<SettingsResponse> {
 export async function updateSettings(
   payload: SettingsUpdateRequest
 ): Promise<SettingsResponse> {
-  const response = await fetch("/api/settings", {
+  const response = await fetch(resolveApiUrl("/api/settings"), {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -68,7 +82,7 @@ export async function createJob(params: {
     formData.append("project_name", params.projectName.trim());
   }
 
-  const response = await fetch("/api/jobs", {
+  const response = await fetch(resolveApiUrl("/api/jobs"), {
     method: "POST",
     body: formData,
   });
@@ -80,7 +94,7 @@ export async function createJob(params: {
 }
 
 export async function getJob(jobId: string): Promise<JobStatus> {
-  const response = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`);
+  const response = await fetch(resolveApiUrl(`/api/jobs/${encodeURIComponent(jobId)}`));
   if (!response.ok) {
     throw new Error(await parseErrorMessage(response));
   }
@@ -88,7 +102,7 @@ export async function getJob(jobId: string): Promise<JobStatus> {
 }
 
 export async function listProjects(): Promise<ProjectSummary[]> {
-  const response = await fetch("/api/projects");
+  const response = await fetch(resolveApiUrl("/api/projects"));
   if (!response.ok) {
     throw new Error(await parseErrorMessage(response));
   }
@@ -98,7 +112,7 @@ export async function listProjects(): Promise<ProjectSummary[]> {
 
 export async function getTimeline(projectId: string): Promise<Timeline> {
   const response = await fetch(
-    `/api/projects/${encodeURIComponent(projectId)}/timeline`
+    resolveApiUrl(`/api/projects/${encodeURIComponent(projectId)}/timeline`)
   );
   if (!response.ok) {
     throw new Error(await parseErrorMessage(response));
@@ -111,7 +125,7 @@ export async function saveTimeline(
   timeline: Timeline
 ): Promise<Timeline> {
   const response = await fetch(
-    `/api/projects/${encodeURIComponent(projectId)}/timeline`,
+    resolveApiUrl(`/api/projects/${encodeURIComponent(projectId)}/timeline`),
     {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
@@ -124,23 +138,100 @@ export async function saveTimeline(
   return (await response.json()) as Timeline;
 }
 
+export async function searchSceneMedia(
+  projectId: string,
+  sceneId: string,
+  query: string,
+): Promise<SceneCustomSearchResponse> {
+  const response = await fetch(
+    resolveApiUrl(
+      `/api/projects/${encodeURIComponent(projectId)}/scenes/${encodeURIComponent(sceneId)}/search`,
+    ),
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ query } satisfies SceneCustomSearchRequest),
+    },
+  );
+  if (!response.ok) {
+    throw new Error(await parseErrorDetail(response, "Failed to search scene clips"));
+  }
+  return (await response.json()) as SceneCustomSearchResponse;
+}
+
+export async function uploadSceneClip(
+  projectId: string,
+  sceneId: string,
+  file: File,
+): Promise<SceneUploadClipResponse> {
+  const formData = new FormData();
+  formData.append("file", file);
+  const response = await fetch(
+    resolveApiUrl(
+      `/api/projects/${encodeURIComponent(projectId)}/scenes/${encodeURIComponent(sceneId)}/upload-clip`,
+    ),
+    {
+      method: "POST",
+      body: formData,
+    },
+  );
+  if (!response.ok) {
+    throw new Error(await parseErrorDetail(response, "Failed to upload local clip"));
+  }
+  return (await response.json()) as SceneUploadClipResponse;
+}
+
 export async function getFfmpegHealth(
   recheck = false
 ): Promise<FFmpegHealthReport> {
   const query = recheck ? "?recheck=true" : "";
-  const response = await fetch(`/api/system/ffmpeg${query}`);
+  const response = await fetch(resolveApiUrl(`/api/system/ffmpeg${query}`));
   if (!response.ok) {
     throw new Error(await parseErrorMessage(response));
   }
   return (await response.json()) as FFmpegHealthReport;
 }
 
+export async function getProvidersHealth(
+  live = false,
+): Promise<ProvidersHealthResponse> {
+  const query = live ? "?live=true" : "";
+  const response = await fetch(resolveApiUrl(`/api/providers/health${query}`));
+  if (!response.ok) {
+    throw new Error(
+      await parseErrorDetail(response, "Failed to check provider health"),
+    );
+  }
+  return (await response.json()) as ProvidersHealthResponse;
+}
+
 export async function getDiagnosticsText(): Promise<string> {
-  const response = await fetch("/api/system/diagnostics?format=text");
+  const response = await fetch(resolveApiUrl("/api/system/diagnostics?format=text"));
   if (!response.ok) {
     throw new Error(await parseErrorMessage(response));
   }
   return await response.text();
+}
+
+export function getDiagnosticsExportUrl(): string {
+  return resolveApiUrl("/api/diagnostics/export");
+}
+
+export async function downloadDiagnosticsZip(): Promise<{
+  blob: Blob;
+  filename: string;
+}> {
+  const response = await fetch(getDiagnosticsExportUrl());
+  if (!response.ok) {
+    throw new Error(
+      await parseErrorDetail(response, "Failed to export diagnostics ZIP"),
+    );
+  }
+  const blob = await response.blob();
+  const disposition = response.headers.get("Content-Disposition") ?? "";
+  const match = disposition.match(/filename="?([^";]+)"?/i);
+  const filename = match?.[1] ?? "foxet-diagnostics.zip";
+  return { blob, filename };
 }
 
 export async function startExport(
@@ -148,7 +239,7 @@ export async function startExport(
   payload: ExportRequest
 ): Promise<ExportStatus> {
   const response = await fetch(
-    `/api/projects/${encodeURIComponent(projectId)}/export`,
+    resolveApiUrl(`/api/projects/${encodeURIComponent(projectId)}/export`),
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -163,7 +254,9 @@ export async function startExport(
 }
 
 export async function getExportStatus(exportId: string): Promise<ExportStatus> {
-  const response = await fetch(`/api/exports/${encodeURIComponent(exportId)}`);
+  const response = await fetch(
+    resolveApiUrl(`/api/exports/${encodeURIComponent(exportId)}`),
+  );
   if (!response.ok) {
     throw new Error(await parseErrorMessage(response));
   }
@@ -172,7 +265,7 @@ export async function getExportStatus(exportId: string): Promise<ExportStatus> {
 
 export async function cancelExport(exportId: string): Promise<ExportStatus> {
   const response = await fetch(
-    `/api/exports/${encodeURIComponent(exportId)}/cancel`,
+    resolveApiUrl(`/api/exports/${encodeURIComponent(exportId)}/cancel`),
     { method: "POST" }
   );
   if (!response.ok) {
@@ -185,7 +278,7 @@ export async function buildExportZip(
   exportId: string
 ): Promise<ExportZipResponse> {
   const response = await fetch(
-    `/api/exports/${encodeURIComponent(exportId)}/zip`,
+    resolveApiUrl(`/api/exports/${encodeURIComponent(exportId)}/zip`),
     { method: "POST" }
   );
   if (!response.ok) {
@@ -195,7 +288,7 @@ export async function buildExportZip(
 }
 
 export function getExportZipDownloadUrl(exportId: string): string {
-  return `/api/exports/${encodeURIComponent(exportId)}/zip`;
+  return resolveApiUrl(`/api/exports/${encodeURIComponent(exportId)}/zip`);
 }
 
 async function parseErrorDetail(response: Response, fallback: string): Promise<string> {
@@ -217,11 +310,14 @@ export async function renameProject(
   projectId: string,
   name: string,
 ): Promise<ProjectSummary> {
-  const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}`, {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name } satisfies ProjectRenameRequest),
-  });
+  const response = await fetch(
+    resolveApiUrl(`/api/projects/${encodeURIComponent(projectId)}`),
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name } satisfies ProjectRenameRequest),
+    },
+  );
   if (!response.ok) {
     throw new Error(await parseErrorDetail(response, "Failed to rename project"));
   }
@@ -231,9 +327,12 @@ export async function renameProject(
 export async function deleteProject(
   projectId: string,
 ): Promise<ProjectDeleteResponse> {
-  const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}`, {
-    method: "DELETE",
-  });
+  const response = await fetch(
+    resolveApiUrl(`/api/projects/${encodeURIComponent(projectId)}`),
+    {
+      method: "DELETE",
+    },
+  );
   if (!response.ok) {
     throw new Error(await parseErrorDetail(response, "Failed to delete project"));
   }
@@ -246,7 +345,7 @@ export async function testAiSlot(
 ): Promise<TestAIProviderResponse> {
   const hasPayload = payload && Object.keys(payload).length > 0;
   const response = await fetch(
-    `/api/settings/test-ai/${encodeURIComponent(slotId)}`,
+    resolveApiUrl(`/api/settings/test-ai/${encodeURIComponent(slotId)}`),
     {
       method: "POST",
       headers: hasPayload ? { "Content-Type": "application/json" } : undefined,
@@ -265,7 +364,7 @@ export async function testPixabaySlot(
 ): Promise<TestPixabaySlotResponse> {
   const hasPayload = payload && Object.keys(payload).length > 0;
   const response = await fetch(
-    `/api/settings/test-pixabay/${encodeURIComponent(slotId)}`,
+    resolveApiUrl(`/api/settings/test-pixabay/${encodeURIComponent(slotId)}`),
     {
       method: "POST",
       headers: hasPayload ? { "Content-Type": "application/json" } : undefined,

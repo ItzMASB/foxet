@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import shutil
 import tempfile
@@ -14,6 +15,8 @@ from typing import Callable, Optional
 from uuid import uuid4
 
 import httpx
+
+logger = logging.getLogger("foxet.export")
 
 from app.config import AppConfig
 from app.models.exports import (
@@ -276,6 +279,14 @@ class ExportManager:
         status = self._project_store.load_export_status(export_id)
         if status is None:
             return
+        logger.info(
+            "Starting export %s for project %s (%s @ %sfps, %d scenes)",
+            export_id,
+            timeline.project.id,
+            status.resolution_preset,
+            status.fps,
+            len(timeline.scenes),
+        )
 
         cancel_event = self._cancel_events.get(export_id)
         output_dir = self._project_store.export_output_dir(export_id)
@@ -300,6 +311,7 @@ class ExportManager:
             status.updated_at = now
             status.completed_at = now
             self._project_store.save_export_status(status)
+            logger.error("Export %s failed: %s", export_id, message)
 
         def _mark_cancelled() -> None:
             now = _utcnow()
@@ -308,10 +320,12 @@ class ExportManager:
             status.updated_at = now
             status.completed_at = now
             self._project_store.save_export_status(status)
+            logger.info("Export %s cancelled", export_id)
 
         try:
             health = await self.get_ffmpeg_health(recheck=False)
             if not health.available or not health.ffmpeg_path or not health.ffprobe_path:
+                logger.error("Export %s aborted: FFmpeg unavailable (%s)", export_id, health.diagnostics)
                 _mark_failed(f"FFmpeg is unavailable: {health.diagnostics}")
                 return
 
@@ -370,6 +384,7 @@ class ExportManager:
                     cancel_event=cancel_event,
                     register_process=_register_proc,
                     coverr_api_key=coverr_api_key,
+                    projects_dir=self._config.projects_dir,
                 )
                 clip_elapsed = max(0.01, time.perf_counter() - t0)
                 clip_elapsed_samples.append(clip_elapsed)
@@ -381,6 +396,12 @@ class ExportManager:
                 if outcome.used_black_filler:
                     filler_scene_ids.add(scene.id)
                     status.black_filler_count += 1
+                    logger.warning(
+                        "Export %s scene %s fell back to black filler: %s",
+                        export_id,
+                        scene.id,
+                        "; ".join(outcome.warnings) or "no qualifying clip",
+                    )
                     if scene.selected_clip is not None:
                         status.failed_clips += 1
 
@@ -471,6 +492,14 @@ class ExportManager:
             status.updated_at = now
             status.completed_at = now
             self._project_store.save_export_status(status)
+            logger.info(
+                "Export %s completed (%d clips, %d black fillers, encoder=%s, failures=%s)",
+                export_id,
+                status.completed_clips,
+                status.black_filler_count,
+                status.active_encoder,
+                status.encoder_failures,
+            )
         except ExportCancelledError:
             _mark_cancelled()
         except asyncio.CancelledError:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -126,6 +127,46 @@ def default_data_dir() -> Path:
     return Path(user_data_dir("foxet", appauthor=False)).resolve()
 
 
+def _contains_ffmpeg_binaries(path: Path) -> bool:
+    for base in ("ffmpeg", "ffprobe"):
+        for name in (f"{base}.exe", base) if sys.platform == "win32" else (base, f"{base}.exe"):
+            if (path / name).is_file():
+                return True
+    return False
+
+
+def resolve_bundled_bin_dir() -> Optional[Path]:
+    """Locate bundled FFmpeg/FFprobe binary directory from env var or executable location."""
+    env_bin = os.getenv("FOXET_BIN_DIR", "").strip()
+    if env_bin:
+        try:
+            resolved_env = Path(env_bin).expanduser().resolve()
+            if resolved_env.is_dir():
+                return resolved_env
+        except OSError:
+            pass
+
+    exe_dir = Path(sys.executable).resolve().parent
+    candidates: list[Path] = [
+        exe_dir / "bin",
+        exe_dir.parent / "bin",
+        exe_dir.parent.parent / "bin",
+    ]
+
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(str(meipass)) / "bin")
+
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+            if resolved.is_dir() and _contains_ffmpeg_binaries(resolved):
+                return resolved
+        except OSError:
+            continue
+    return None
+
+
 @dataclass
 class AppConfig:
     """Application runtime configuration with strict loopback binding."""
@@ -203,12 +244,25 @@ class AppConfig:
     def pixabay_cache_dir(self) -> Path:
         return self.cache_dir / "pixabay"
 
+    @property
+    def logs_dir(self) -> Path:
+        return self.data_dir / "logs"
+
+    @property
+    def backend_log_file(self) -> Path:
+        return self.logs_dir / "backend.log"
+
+    @property
+    def desktop_log_file(self) -> Path:
+        return self.logs_dir / "desktop.log"
+
     def ensure_directories(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
         self.projects_dir.mkdir(parents=True, exist_ok=True)
         self.exports_dir.mkdir(parents=True, exist_ok=True)
         self.pixabay_cache_dir.mkdir(parents=True, exist_ok=True)
+        self.logs_dir.mkdir(parents=True, exist_ok=True)
 
     def resolve_whisper_runtime(self) -> WhisperRuntimeConfig:
         return resolve_whisper_runtime(

@@ -24,6 +24,7 @@ from app.models.timeline import (
     GenerationSettings,
     MediaClip,
     MediaProvider,
+    Scene,
     SourceAttribution,
     VideoFormat,
     VisualScoringMode,
@@ -101,6 +102,15 @@ class SceneMediaMatch:
     alternates: list[MediaClip]
     needs_review: bool
     review_reason: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class SingleSceneSearchResult:
+    """Custom interactive search candidates for one scene."""
+
+    candidates: list[MediaClip]
+    providers_queried: list[MediaProvider]
+    warnings: list[str]
 
 
 @dataclass(frozen=True)
@@ -438,6 +448,8 @@ class MediaSearchService:
         story_theme: Optional[str] = None,
         router_session: Optional[LLMRouterSession] = None,
         cache_dir: Optional[Path] = None,
+        _custom_search_mode: bool = False,
+        _custom_max_results: int = 8,
     ) -> MediaSearchBatchResult:
         """Query Coverr, Pixabay (multi-slot + 24h cache), and archival photo providers with video-first accuracy lock."""
         coverr_key = (stored_settings.coverr_api_key or "").strip()
@@ -454,7 +466,9 @@ class MediaSearchService:
         )
 
         scoring_mode: VisualScoringMode
-        if stored_settings.visual_scoring_mode is not None:
+        if _custom_search_mode:
+            scoring_mode = "lite"
+        elif stored_settings.visual_scoring_mode is not None:
             scoring_mode = stored_settings.visual_scoring_mode
         elif (
             stored_settings.ai_clip_verification
@@ -465,8 +479,11 @@ class MediaSearchService:
         else:
             scoring_mode = self._default_visual_scoring_mode
 
-        any_real_photo_scene = enable_real_photos and any(
-            visual_plans[scene.id].preferred_media_type == "real_photo" for scene in scenes
+        any_real_photo_scene = enable_real_photos and (
+            _custom_search_mode
+            or any(
+                visual_plans[scene.id].preferred_media_type == "real_photo" for scene in scenes
+            )
         )
         has_any_archive_key = enable_real_photos and bool(smithsonian_key or europeana_key)
 
@@ -839,8 +856,11 @@ class MediaSearchService:
             )
 
             # Video-first routing: "video" scenes search stock video first; "real_photo" or keyless scenes query photo archives.
+            # Interactive custom scene search enables both stock + photo archives (when enabled) and queries Pixabay directly.
             include_stock = has_stock_keys
-            include_photos = enable_real_photos and (is_real_photo_scene or not has_stock_keys)
+            include_photos = enable_real_photos and (
+                _custom_search_mode or is_real_photo_scene or not has_stock_keys
+            )
 
             clips = await _query_providers_for_query(
                 client,
@@ -853,7 +873,8 @@ class MediaSearchService:
                 include_photos=include_photos,
                 allow_artwork=allow_artwork,
                 allow_museum_archives=allow_museums,
-                include_nasa=include_nasa,
+                include_nasa=include_nasa or _custom_search_mode,
+                force_pixabay=_custom_search_mode,
             )
 
             unique_by_id: dict[str, MediaClip] = {}
@@ -1112,11 +1133,20 @@ class MediaSearchService:
                         used_asset_keys.add(asset_key)
                         break
 
+            alt_floor = 0.0 if _custom_search_mode else MIN_ALTERNATE_SCORE_THRESHOLD
+            alt_limit = (
+                max(1, _custom_max_results - (1 if selected_clip is not None else 0))
+                if _custom_search_mode
+                else max(MIN_ALTERNATES_PER_SCENE, 5)
+            )
             remaining = [
                 candidate
                 for candidate in ordered_pool
                 if (selected_clip is None or candidate.id != selected_clip.id)
-                and candidate.match_score >= MIN_ALTERNATE_SCORE_THRESHOLD
+                and (
+                    candidate.match_score >= alt_floor
+                    or (_custom_search_mode and len(ordered_pool) <= _custom_max_results)
+                )
             ]
             remaining_sorted = sorted(
                 remaining,
@@ -1128,7 +1158,7 @@ class MediaSearchService:
                 ),
                 reverse=True,
             )
-            alternates = remaining_sorted[: max(MIN_ALTERNATES_PER_SCENE, 5)]
+            alternates = remaining_sorted[:alt_limit]
 
             review_reason: Optional[str] = None
             if selected_clip is None:
@@ -1161,4 +1191,67 @@ class MediaSearchService:
             providers_queried=ordered_providers,
             visual_scoring_mode=effective_mode,
             warnings=list(dict.fromkeys(warnings)),
+        )
+
+    async def search_single_scene(
+        self,
+        *,
+        scene: Scene,
+        query: str,
+        settings: GenerationSettings,
+        stored_settings: StoredSettings,
+        story_theme: Optional[str] = None,
+        max_results: int = 8,
+        cache_dir: Optional[Path] = None,
+    ) -> SingleSceneSearchResult:
+        """Run an interactive multi-provider search for a single scene using a user-entered query."""
+        clean_query = " ".join(query.strip().split())
+        keywords = [
+            tok
+            for tok in re.findall(r"[a-zA-Z0-9]+", clean_query.lower())
+            if len(tok) >= 2
+        ][:6]
+        if not keywords and clean_query:
+            keywords = [clean_query.lower()]
+
+        paced_scene = PacedScene(
+            id=scene.id,
+            index=scene.index,
+            start_sec=scene.start_sec,
+            end_sec=scene.end_sec,
+            duration_sec=scene.duration_sec,
+            is_hook=scene.is_hook,
+            spoken_line=scene.spoken_line,
+            words=[],
+        )
+        preferred = scene.preferred_media_type or "video"
+        plan = SceneVisualPlan(
+            scene_id=scene.id,
+            visual_query=clean_query,
+            visual_keywords=keywords,
+            source="fallback",
+            fallback_query=clean_query,
+            preferred_media_type=preferred,
+            entity_focus=clean_query if preferred == "real_photo" else None,
+        )
+        batch = await self.search_scenes(
+            [paced_scene],
+            {scene.id: plan},
+            settings,
+            stored_settings,
+            story_theme=story_theme,
+            cache_dir=cache_dir,
+            _custom_search_mode=True,
+            _custom_max_results=max(1, max_results),
+        )
+        match = batch.matches_by_scene_id.get(scene.id)
+        candidates: list[MediaClip] = []
+        if match is not None:
+            if match.selected_clip is not None:
+                candidates.append(match.selected_clip)
+            candidates.extend(match.alternates)
+        return SingleSceneSearchResult(
+            candidates=candidates[: max(1, max_results)],
+            providers_queried=batch.providers_queried,
+            warnings=batch.warnings,
         )

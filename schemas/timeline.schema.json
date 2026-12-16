@@ -99,6 +99,7 @@
             "nasa",
             "smithsonian",
             "europeana",
+            "local",
             "pexels"
           ],
           "title": "Provider",
@@ -483,6 +484,7 @@
             "nasa",
             "smithsonian",
             "europeana",
+            "local",
             "pexels"
           ],
           "title": "Provider",
@@ -634,6 +636,7 @@
               "nasa",
               "smithsonian",
               "europeana",
+              "local",
               "pexels"
             ],
             "type": "string"

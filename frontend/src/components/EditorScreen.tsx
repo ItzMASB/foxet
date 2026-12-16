@@ -18,6 +18,7 @@ import {
   getExportZipDownloadUrl,
   saveTimeline,
   startExport,
+  uploadSceneClip,
 } from "../api/client";
 import type {
   ExportStatus,
@@ -50,6 +51,7 @@ export function EditorScreen({
   const [exportError, setExportError] = useState<string | null>(null);
   const [startingExport, setStartingExport] = useState(false);
   const [buildingZip, setBuildingZip] = useState(false);
+  const [noMatchConfirmOpen, setNoMatchConfirmOpen] = useState(false);
 
   useEffect(() => {
     setDraft(timeline);
@@ -152,6 +154,49 @@ export function EditorScreen({
     setSaveError(null);
   };
 
+  const handleSelectCustomCandidate = (sceneId: string, candidate: MediaClip) => {
+    setDraft((prev) => ({
+      ...prev,
+      scenes: prev.scenes.map((scene) => {
+        if (scene.id !== sceneId) {
+          return scene;
+        }
+        const remainingAlternates = scene.alternates.filter(
+          (c) => c.id !== candidate.id
+        );
+        if (
+          scene.selected_clip &&
+          scene.selected_clip.id !== candidate.id
+        ) {
+          remainingAlternates.unshift(scene.selected_clip);
+        }
+        return {
+          ...scene,
+          selected_clip: candidate,
+          alternates: remainingAlternates,
+          match_score: candidate.match_score,
+          source_attribution: candidate.attribution,
+          needs_review: false,
+          review_reason: null,
+        };
+      }),
+    }));
+    setHasUnsavedChanges(true);
+    setSaveError(null);
+  };
+
+  const handleUploadLocalClip = async (sceneId: string, file: File) => {
+    const response = await uploadSceneClip(draft.project.id, sceneId, file);
+    setDraft(response.timeline);
+    setHasUnsavedChanges(false);
+    setSaveError(null);
+    onTimelineUpdated(response.timeline);
+    onNotify(
+      `Uploaded local clip '${file.name}' to Scene ${response.scene.index + 1}.`,
+      "success"
+    );
+  };
+
   const persistEdits = async (): Promise<Timeline | null> => {
     setSavingEdits(true);
     setSaveError(null);
@@ -172,7 +217,12 @@ export function EditorScreen({
     }
   };
 
-  const handleExport = async () => {
+  const missingClipScenes = draft.scenes.filter(
+    (scene) => scene.selected_clip === null
+  );
+
+  const runExportNow = async () => {
+    setNoMatchConfirmOpen(false);
     setExportError(null);
     setSaveError(null);
 
@@ -200,6 +250,14 @@ export function EditorScreen({
     } finally {
       setStartingExport(false);
     }
+  };
+
+  const handleExport = async () => {
+    if (missingClipScenes.length > 0) {
+      setNoMatchConfirmOpen(true);
+      return;
+    }
+    await runExportNow();
   };
 
   const handleCancelExport = async () => {
@@ -580,14 +638,73 @@ export function EditorScreen({
           displayedScenes.map((scene) => (
             <SceneCard
               key={scene.id}
+              projectId={draft.project.id}
               scene={scene}
               onSwapAlternate={handleSwapAlternate}
               onChangeTrimStart={handleChangeTrimStart}
               onClearNeedsReview={handleClearNeedsReview}
+              onSelectCustomCandidate={handleSelectCustomCandidate}
+              onUploadLocalClip={handleUploadLocalClip}
             />
           ))
         )}
       </div>
+
+      {noMatchConfirmOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-sm">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="no-match-export-title"
+            className="glass-card w-full max-w-md space-y-4 p-6"
+          >
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-500/15 text-amber-600 dark:text-amber-300">
+                <AlertTriangle className="h-5 w-5" />
+              </div>
+              <div>
+                <h2
+                  id="no-match-export-title"
+                  className="text-base font-bold text-slate-900 dark:text-white"
+                >
+                  {missingClipScenes.length} scene
+                  {missingClipScenes.length === 1 ? " has" : "s have"} no matched clip
+                </h2>
+                <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+                  Scenes with NO MATCH render black filler frames unless you add
+                  a custom search clip or upload a local video/image first.
+                </p>
+                <p className="mt-2 rounded-lg bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-800 dark:text-amber-200">
+                  Missing clips:{" "}
+                  {missingClipScenes
+                    .map((scene) => `Scene ${scene.index + 1}`)
+                    .join(", ")}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setNoMatchConfirmOpen(false);
+                  setReviewFilterOnly(true);
+                }}
+                className="glass-btn px-4 py-2 text-xs font-semibold"
+              >
+                Review Missing Scenes
+              </button>
+              <button
+                type="button"
+                onClick={() => void runExportNow()}
+                className="primary-gradient-btn px-4 py-2 text-xs font-semibold"
+              >
+                Export Anyway
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

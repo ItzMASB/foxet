@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -57,6 +58,9 @@ def _initial_steps() -> list[JobStepProgress]:
         JobStepProgress(name=name, label=STEP_LABELS[name], status="pending")
         for name in PIPELINE_STEPS_ORDER
     ]
+
+
+logger = logging.getLogger("foxet.pipeline")
 
 
 class JobManager:
@@ -125,6 +129,7 @@ class JobManager:
         )
         self._tasks[job_id] = task
         task.add_done_callback(lambda _: self._tasks.pop(job_id, None))
+        logger.info("Submitted generation job %s for project %s (%s)", job_id, project_id, audio_filename)
         return job
 
     def get_job(self, job_id: str) -> Optional[JobStatus]:
@@ -179,6 +184,7 @@ class JobManager:
                 step.started_at = now
                 break
         self._project_store.save_job(job)
+        logger.info("Job %s step '%s' started: %s", job.job_id, step_name, message)
 
     def _complete_step(self, job: JobStatus, step_name: PipelineStepName, message: str) -> None:
         now = _utcnow()
@@ -190,6 +196,7 @@ class JobManager:
                 step.completed_at = now
                 break
         self._project_store.save_job(job)
+        logger.info("Job %s step '%s' completed: %s", job.job_id, step_name, message)
 
     def _fail_job(self, job: JobStatus, error_message: str) -> None:
         now = _utcnow()
@@ -205,6 +212,7 @@ class JobManager:
                 step.completed_at = now
                 break
         self._project_store.save_job(job)
+        logger.error("Job %s failed at step '%s': %s", job.job_id, job.current_step, error_message)
 
     async def _run_job(self, *, job_id: str, audio_path: Path, audio_ext: str) -> None:
         job = self._project_store.load_job(job_id)

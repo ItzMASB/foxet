@@ -3,8 +3,10 @@ import {
   ClipboardCopy,
   Film,
   FolderKanban,
+  Loader2,
   Moon,
   PlusCircle,
+  RefreshCw,
   Settings,
   Sun,
 } from "lucide-react";
@@ -26,6 +28,11 @@ interface SidebarProps {
   hasActiveJob: boolean;
   theme: ThemeMode;
   copyingDiagnostics: boolean;
+  appVersion?: string;
+  isDesktopRuntime?: boolean;
+  checkingUpdate?: boolean;
+  updateStatusText?: string | null;
+  onCheckUpdates?: () => void;
   onNavigate: (view: ActiveNavView) => void;
   onOpenSettings: () => void;
   onCopyDiagnostics: () => void;
@@ -39,6 +46,11 @@ export function Sidebar({
   hasActiveJob,
   theme,
   copyingDiagnostics,
+  appVersion = "1.0.0",
+  isDesktopRuntime = false,
+  checkingUpdate = false,
+  updateStatusText = null,
+  onCheckUpdates,
   onNavigate,
   onOpenSettings,
   onCopyDiagnostics,
@@ -169,8 +181,39 @@ export function Sidebar({
           </button>
         </div>
 
+        {isDesktopRuntime && onCheckUpdates ? (
+          <div className="space-y-1 pt-1">
+            <button
+              type="button"
+              disabled={checkingUpdate}
+              onClick={onCheckUpdates}
+              className="flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-xs font-medium text-slate-600 transition hover:bg-slate-200/60 hover:text-slate-900 disabled:opacity-60 dark:text-slate-300 dark:hover:bg-white/10 dark:hover:text-white"
+            >
+              <span className="inline-flex items-center gap-2">
+                {checkingUpdate ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-500" />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5" />
+                )}
+                <span>{checkingUpdate ? "Checking updates..." : "Check for Updates"}</span>
+              </span>
+            </button>
+            {updateStatusText && (
+              <p className="px-3 text-[11px] text-slate-500 dark:text-slate-400">
+                {updateStatusText}
+              </p>
+            )}
+          </div>
+        ) : (
+          <div className="px-2 pt-1">
+            <span className="inline-flex items-center rounded-full border border-slate-300/80 bg-slate-200/50 px-2 py-0.5 text-[10px] font-medium text-slate-600 dark:border-white/10 dark:bg-white/5 dark:text-slate-400">
+              Web Dev Mode
+            </span>
+          </div>
+        )}
+
         <div className="flex items-center justify-between px-2 pt-1 text-[11px] text-slate-500 dark:text-slate-500">
-          <span>Foxet v0.1.0</span>
+          <span>Foxet v{appVersion}</span>
           <span className="font-mono">127.0.0.1</span>
         </div>
       </div>

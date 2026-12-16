@@ -1,0 +1,159 @@
+name: Build & Release Windows Desktop Installer
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: backend/pyproject.toml
+
+      - name: Install backend dependencies and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e "./backend[dev]" pyinstaller
+
+      - name: Download static Windows FFmpeg & FFprobe
+        run: |
+          $ffmpegUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
+          $zipFile = "$env:RUNNER_TEMP/ffmpeg-win64.zip"
+          $extractDir = "$env:RUNNER_TEMP/ffmpeg-extract"
+          Invoke-WebRequest -Uri $ffmpegUrl -OutFile $zipFile -UseBasicParsing
+          Expand-Archive -Path $zipFile -DestinationPath $extractDir -Force
+          $ffmpegExe = Get-ChildItem -Path $extractDir -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          $ffprobeExe = Get-ChildItem -Path $extractDir -Recurse -Filter "ffprobe.exe" | Select-Object -First 1
+          if (-not $ffmpegExe -or -not $ffprobeExe) {
+            throw "Failed to locate ffmpeg.exe or ffprobe.exe inside downloaded archive."
+          }
+          New-Item -ItemType Directory -Force -Path "src-tauri/resources/bin" | Out-Null
+          Get-ChildItem -Path "src-tauri/resources/bin" -Exclude ".gitkeep" | Remove-Item -Recurse -Force
+          Copy-Item $ffmpegExe.FullName -Destination "src-tauri/resources/bin/ffmpeg.exe" -Force
+          Copy-Item $ffprobeExe.FullName -Destination "src-tauri/resources/bin/ffprobe.exe" -Force
+
+      - name: Run backend pytest suite
+        working-directory: backend
+        env:
+          FOXET_BIN_DIR: ${{ github.workspace }}\src-tauri\resources\bin
+        run: |
+          pytest -v
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies and verify build
+        working-directory: frontend
+        run: |
+          npm ci
+          npm test
+          npm run typecheck
+          npm run build
+
+      - name: Bundle Python backend with PyInstaller
+        run: |
+          pyinstaller --clean --noconfirm --distpath backend/dist --workpath backend/build backend/foxet_backend.spec
+          New-Item -ItemType Directory -Force -Path "src-tauri/resources/backend" | Out-Null
+          Get-ChildItem -Path "src-tauri/resources/backend" -Exclude ".gitkeep" | Remove-Item -Recurse -Force
+          Copy-Item -Path "backend/dist/foxet-backend/*" -Destination "src-tauri/resources/backend/" -Recurse -Force
+          if (-not (Test-Path "src-tauri/resources/backend/foxet-backend.exe")) {
+            throw "Expected PyInstaller output src-tauri/resources/backend/foxet-backend.exe not found."
+          }
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Build Tauri v2 Windows NSIS installer
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $extraArgs = @()
+          if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            Write-Warning "TAURI_SIGNING_PRIVATE_KEY is not set; building unsigned NSIS installer without updater .sig artifacts."
+            $noSignConfig = Join-Path $env:RUNNER_TEMP "tauri-nosign.json"
+            Set-Content -Path $noSignConfig -Value '{"bundle":{"createUpdaterArtifacts":false}}' -Encoding utf8
+            $extraArgs = @("--config", $noSignConfig)
+          }
+          npx --yes @tauri-apps/cli@^2 build --bundles nsis @extraArgs
+
+      - name: Generate latest.json updater manifest
+        id: manifest
+        run: |
+          $nsisDir = "src-tauri/target/release/bundle/nsis"
+          $installer = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $installer) {
+            throw "NSIS installer executable was not produced in $nsisDir."
+          }
+          $sigFile = Get-ChildItem -Path $nsisDir -Filter "*.sig" | Select-Object -First 1
+          $releaseDir = "$env:RUNNER_TEMP/release-assets"
+          New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
+          Copy-Item $installer.FullName -Destination $releaseDir -Force
+
+          if ($sigFile) {
+            Copy-Item $sigFile.FullName -Destination $releaseDir -Force
+            $tauriConf = Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
+            $version = $tauriConf.version
+            $tag = if ($env:GITHUB_REF_NAME -and $env:GITHUB_REF_NAME.StartsWith("v")) {
+              $env:GITHUB_REF_NAME
+            } else {
+              "v$version"
+            }
+            $signature = (Get-Content $sigFile.FullName -Raw).Trim()
+            $downloadUrl = "https://github.com/$($env:GITHUB_REPOSITORY)/releases/download/$tag/$($installer.Name)"
+            $manifest = @{
+              version   = $version
+              notes     = "Foxet $tag desktop release"
+              pub_date  = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+              platforms = @{
+                "windows-x86_64" = @{
+                  signature = $signature
+                  url       = $downloadUrl
+                }
+              }
+            } | ConvertTo-Json -Depth 5
+            $manifestPath = Join-Path $releaseDir "latest.json"
+            Set-Content -Path $manifestPath -Value $manifest -Encoding utf8
+            Write-Host "Generated updater manifest latest.json pointing to $downloadUrl"
+          } else {
+            Write-Warning "No .sig updater signature found; skipping latest.json generation."
+          }
+
+      - name: Upload installer build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: foxet-windows-installer
+          path: ${{ runner.temp }}/release-assets/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ runner.temp }}/release-assets/*
+          generate_release_notes: true

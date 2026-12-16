@@ -1,13 +1,17 @@
 import {
+  Activity,
   ArrowDown,
   ArrowUp,
   CheckCircle2,
   Cpu,
   ExternalLink,
+  FileArchive,
+  FolderOpen,
   Image as ImageIcon,
   KeyRound,
   Loader2,
   Plus,
+  RefreshCw,
   ShieldCheck,
   Sliders,
   Sparkles,
@@ -15,11 +19,22 @@ import {
   XCircle,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { testAiSlot, testPixabaySlot, updateSettings } from "../api/client";
+import {
+  downloadDiagnosticsZip,
+  getDiagnosticsExportUrl,
+  getProvidersHealth,
+  testAiSlot,
+  testPixabaySlot,
+  updateSettings,
+} from "../api/client";
+import { isTauriRuntime, openLogsFolder } from "../lib/desktop";
 import type {
   AIProviderSlotUpdate,
   PacingSections,
   PixabayKeySlotUpdate,
+  ProviderHealthItem,
+  ProviderHealthStatus,
+  ProvidersHealthResponse,
   PublicAIProviderSlot,
   PublicPixabayKeySlot,
   SettingsResponse,
@@ -234,6 +249,144 @@ export function SettingsScreen({
   const [aiError, setAiError] = useState<string | null>(null);
   const [confirmClearAllAi, setConfirmClearAllAi] = useState(false);
   const [clearingAllAi, setClearingAllAi] = useState(false);
+
+  const [liveHealth, setLiveHealth] = useState<ProvidersHealthResponse | null>(
+    null,
+  );
+  const [checkingProviders, setCheckingProviders] = useState(false);
+  const [providerHealthError, setProviderHealthError] = useState<string | null>(
+    null,
+  );
+  const [exportingDiagnostics, setExportingDiagnostics] = useState(false);
+  const [diagnosticsNotice, setDiagnosticsNotice] = useState<string | null>(
+    null,
+  );
+  const [diagnosticsError, setDiagnosticsError] = useState<string | null>(null);
+  const isDesktop = isTauriRuntime();
+
+  const baselineHealthItems = useMemo<ProviderHealthItem[]>(() => {
+    const enabledGeminiCount = serverSlots.filter(
+      (s) => s.provider === "gemini" && s.enabled && s.configured,
+    ).length;
+    const anyGemini = serverSlots.some(
+      (s) => s.provider === "gemini" && s.configured,
+    );
+    const enabledPixCount = pixabaySlots.filter(
+      (s) => s.enabled && s.configured,
+    ).length;
+    const anyPix = pixabaySlots.some((s) => s.configured);
+    const coverrConfigured = Boolean(settings?.keys.coverr.configured);
+    const realPhotosEnabled = settings?.enable_real_photos ?? true;
+
+    return [
+      {
+        id: "gemini",
+        name: "Gemini",
+        status: enabledGeminiCount > 0 || anyGemini ? "amber" : "not_configured",
+        configured: anyGemini,
+        enabled: enabledGeminiCount > 0,
+        latency_ms: null,
+        message:
+          enabledGeminiCount > 0
+            ? `${enabledGeminiCount} active key slot(s) configured`
+            : anyGemini
+              ? "Saved key slots disabled"
+              : "Not configured",
+      },
+      {
+        id: "pixabay",
+        name: "Pixabay",
+        status: anyPix ? "amber" : "not_configured",
+        configured: anyPix,
+        enabled: enabledPixCount > 0,
+        latency_ms: null,
+        message:
+          enabledPixCount > 0
+            ? `${enabledPixCount} active key slot(s) configured`
+            : anyPix
+              ? "Saved key slots disabled"
+              : "Not configured",
+      },
+      {
+        id: "coverr",
+        name: "Coverr",
+        status: coverrConfigured ? "amber" : "not_configured",
+        configured: coverrConfigured,
+        enabled: coverrConfigured,
+        latency_ms: null,
+        message: coverrConfigured
+          ? "Key saved — click Test All Providers to verify"
+          : "Not configured",
+      },
+      {
+        id: "wikipedia",
+        name: "Wikipedia",
+        status: realPhotosEnabled ? "green" : "amber",
+        configured: true,
+        enabled: realPhotosEnabled,
+        latency_ms: null,
+        message: realPhotosEnabled
+          ? "No key required (active)"
+          : "Real photos disabled in settings",
+      },
+    ];
+  }, [serverSlots, pixabaySlots, settings]);
+
+  const displayedProviders = liveHealth?.providers ?? baselineHealthItems;
+
+  const handleTestAllProviders = async () => {
+    setCheckingProviders(true);
+    setProviderHealthError(null);
+    try {
+      const report = await getProvidersHealth(true);
+      setLiveHealth(report);
+    } catch (err) {
+      setProviderHealthError(
+        err instanceof Error ? err.message : "Failed to test all providers.",
+      );
+    } finally {
+      setCheckingProviders(false);
+    }
+  };
+
+  const handleExportDiagnosticsZip = async () => {
+    setExportingDiagnostics(true);
+    setDiagnosticsError(null);
+    setDiagnosticsNotice(null);
+    try {
+      const { blob, filename } = await downloadDiagnosticsZip();
+      if (typeof URL.createObjectURL === "function") {
+        const objectUrl = URL.createObjectURL(blob);
+        const anchor = document.createElement("a");
+        anchor.href = objectUrl;
+        anchor.download = filename;
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+      } else {
+        window.open(getDiagnosticsExportUrl(), "_blank", "noopener,noreferrer");
+      }
+      setDiagnosticsNotice(`Exported sanitized bundle ${filename}`);
+    } catch (err) {
+      setDiagnosticsError(
+        err instanceof Error ? err.message : "Failed to export diagnostics ZIP.",
+      );
+    } finally {
+      setExportingDiagnostics(false);
+    }
+  };
+
+  const handleOpenLogsFolder = async () => {
+    setDiagnosticsError(null);
+    try {
+      await openLogsFolder();
+    } catch (err) {
+      setDiagnosticsError(
+        err instanceof Error ? err.message : "Unable to open logs folder.",
+      );
+    }
+  };
 
   const [scoringMode, setScoringMode] = useState<VisualScoringMode>(
     settings?.visual_scoring_mode ?? "lite",
@@ -868,6 +1021,91 @@ export function SettingsScreen({
         </p>
       </div>
 
+      {/* Live Provider Health Strip */}
+      <section
+        aria-label="Provider Health Strip"
+        className="glass-card flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between"
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200">
+            <Activity className="h-3.5 w-3.5 text-amber-500" />
+            <span>Provider Status:</span>
+          </span>
+          {displayedProviders.map((item) => {
+            const statusStyle: Record<
+              ProviderHealthStatus,
+              { badge: string; dot: string; label: string }
+            > = {
+              green: {
+                badge:
+                  "border-emerald-500/35 bg-emerald-500/15 text-emerald-800 dark:text-emerald-200",
+                dot: "bg-emerald-500",
+                label: "Green",
+              },
+              amber: {
+                badge:
+                  "border-amber-500/35 bg-amber-500/15 text-amber-800 dark:text-amber-200",
+                dot: "bg-amber-500",
+                label: "Amber",
+              },
+              red: {
+                badge:
+                  "border-rose-500/40 bg-rose-500/15 text-rose-800 dark:text-rose-200",
+                dot: "bg-rose-500",
+                label: "Red",
+              },
+              not_configured: {
+                badge:
+                  "border-slate-300/80 bg-slate-200/60 text-slate-600 dark:border-white/10 dark:bg-white/5 dark:text-slate-400",
+                dot: "bg-slate-400",
+                label: "Not Configured",
+              },
+            };
+            const visual = statusStyle[item.status];
+            return (
+              <span
+                key={item.id}
+                title={item.message}
+                data-provider-status={item.status}
+                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold ${visual.badge}`}
+              >
+                <span className={`h-2 w-2 rounded-full ${visual.dot}`} />
+                <span>{item.name}</span>
+                <span className="opacity-75">· {visual.label}</span>
+                {item.latency_ms !== null && (
+                  <span className="font-mono text-[10px] opacity-75">
+                    ({item.latency_ms}ms)
+                  </span>
+                )}
+              </span>
+            );
+          })}
+        </div>
+
+        <div className="flex flex-col items-start gap-1 sm:items-end">
+          <button
+            type="button"
+            disabled={checkingProviders}
+            onClick={() => void handleTestAllProviders()}
+            className="glass-btn inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold disabled:opacity-60"
+          >
+            {checkingProviders ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <RefreshCw className="h-3.5 w-3.5" />
+            )}
+            <span>
+              {checkingProviders ? "Testing Providers..." : "Test All Providers"}
+            </span>
+          </button>
+          {providerHealthError && (
+            <p className="text-[11px] text-rose-700 dark:text-rose-300">
+              {providerHealthError}
+            </p>
+          )}
+        </div>
+      </section>
+
       <div className="grid gap-6 lg:grid-cols-2 lg:items-start">
         {/* LEFT COLUMN: Stock Media & Photo Archives */}
         <section className="glass-card space-y-5 p-6">
@@ -1235,6 +1473,66 @@ export function SettingsScreen({
                   events.
                 </p>
               </div>
+            </div>
+          </div>
+
+          {/* Logs & Diagnostics card */}
+          <div className="space-y-3 rounded-2xl border border-slate-200/80 bg-white/60 p-4 dark:border-white/10 dark:bg-slate-900/45">
+            <div className="flex items-start gap-2.5">
+              <FileArchive className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-300" />
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                  Logs &amp; Diagnostics
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-300">
+                  Download a sanitized troubleshooting ZIP containing rotating
+                  logs, FFmpeg hardware status, and failed job summaries with
+                  all API keys scrubbed.
+                </p>
+              </div>
+            </div>
+
+            {diagnosticsError && (
+              <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-200">
+                {diagnosticsError}
+              </div>
+            )}
+
+            {diagnosticsNotice && (
+              <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-200">
+                {diagnosticsNotice}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={exportingDiagnostics}
+                onClick={() => void handleExportDiagnosticsZip()}
+                className="primary-gradient-btn inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold disabled:opacity-60"
+              >
+                {exportingDiagnostics ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <FileArchive className="h-3.5 w-3.5" />
+                )}
+                <span>
+                  {exportingDiagnostics
+                    ? "Building ZIP..."
+                    : "Export Diagnostics ZIP"}
+                </span>
+              </button>
+
+              {isDesktop && (
+                <button
+                  type="button"
+                  onClick={() => void handleOpenLogsFolder()}
+                  className="glass-btn inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold"
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  <span>Open Logs Folder</span>
+                </button>
+              )}
             </div>
           </div>
         </section>

@@ -10,6 +10,7 @@ export type MediaProvider =
   | "nasa"
   | "smithsonian"
   | "europeana"
+  | "local"
   | "pexels";
 export type MediaType = "video" | "image";
 export type PreferredMediaType = "video" | "real_photo";
@@ -365,4 +366,54 @@ export interface ProjectDeleteResponse {
   project_id: string;
   freed_bytes: number;
   deleted_export_count: number;
+}
+
+export interface HealthResponse {
+  status: string;
+  version: string;
+  host: string;
+  port: number;
+  schema_version: string;
+  ffmpeg_available: boolean;
+}
+
+export type ProviderHealthStatus =
+  | "green"
+  | "amber"
+  | "red"
+  | "not_configured";
+
+export interface ProviderHealthItem {
+  id: string;
+  name: string;
+  status: ProviderHealthStatus;
+  configured: boolean;
+  enabled: boolean;
+  latency_ms: number | null;
+  message: string;
+}
+
+export interface ProvidersHealthResponse {
+  checked_at: string;
+  live: boolean;
+  providers: ProviderHealthItem[];
+}
+
+export interface SceneCustomSearchRequest {
+  query: string;
+}
+
+export interface SceneCustomSearchResponse {
+  project_id: string;
+  scene_id: string;
+  query: string;
+  candidates: MediaClip[];
+  providers_queried: MediaProvider[];
+  warnings: string[];
+}
+
+export interface SceneUploadClipResponse {
+  timeline: Timeline;
+  scene: Scene;
+  uploaded_clip: MediaClip;
 }
