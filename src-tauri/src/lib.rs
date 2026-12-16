@@ -51,7 +51,7 @@ mod win_process {
             let set_ok = SetInformationJobObject(
                 job,
                 JobObjectExtendedLimitInformation,
-                &mut info as *mut _ as *mut core::ffi::c_void,
+                &info as *const _ as *const core::ffi::c_void,
                 std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
             );
             if set_ok == 0 {

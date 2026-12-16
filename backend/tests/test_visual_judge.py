@@ -224,23 +224,21 @@ def test_file_uri_to_path_windows_and_posix() -> None:
     win_thumb = file_uri_to_path(
         "file:///C:/Users/runneradmin/AppData/Local/Temp/thumb.png"
     )
-    assert str(win_thumb).startswith("C:")
-    assert not str(win_thumb).startswith("/")
+    assert win_thumb.as_posix() == "C:/Users/runneradmin/AppData/Local/Temp/thumb.png"
+    assert not win_thumb.as_posix().startswith("/")
     assert win_thumb.name == "thumb.png"
 
     win_spaces = file_uri_to_path("file:///C:/My%20Videos/clip%201.mp4")
-    assert str(win_spaces).startswith("C:")
-    assert not str(win_spaces).startswith("/")
-    assert "My Videos" in str(win_spaces)
+    assert win_spaces.as_posix() == "C:/My Videos/clip 1.mp4"
     assert win_spaces.name == "clip 1.mp4"
 
     win_localhost = file_uri_to_path("file://localhost/D:/Media/shot.jpg")
-    assert str(win_localhost).startswith("D:")
-    assert not str(win_localhost).startswith("/")
+    assert win_localhost.as_posix() == "D:/Media/shot.jpg"
     assert win_localhost.name == "shot.jpg"
 
     posix_path = file_uri_to_path("file:///tmp/my%20folder/thumb.png")
-    assert str(posix_path) == "/tmp/my folder/thumb.png"
+    assert posix_path.as_posix() == "/tmp/my folder/thumb.png"
+    assert posix_path.name == "thumb.png"
 
     with pytest.raises(ValueError):
         file_uri_to_path("https://example.com/a.png")

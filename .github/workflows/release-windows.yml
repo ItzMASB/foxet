@@ -86,6 +86,9 @@ jobs:
             throw "Expected PyInstaller output src-tauri/resources/backend/foxet-backend.exe not found."
           }
           & "src-tauri/resources/backend/foxet-backend.exe" --help | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            throw "foxet-backend.exe --help exited with code $LASTEXITCODE"
+          }
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
