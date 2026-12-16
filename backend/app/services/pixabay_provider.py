@@ -1,0 +1,377 @@
+"""Pixabay multi-account failover search, 24-hour local response cache, and live slot tester."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Optional
+
+import httpx
+
+from app.config import FOXET_USER_AGENT, PIXABAY_CACHE_TTL_SECONDS
+from app.models.settings import (
+    StoredPixabayKeySlot,
+    StoredSettings,
+    TestPixabaySlotResponse,
+)
+from app.services.http_client import create_ipv4_async_client, format_exception_message
+from app.services.photo_providers import (
+    ProviderCircuitBreaker,
+    ProviderConnectionError,
+    ProviderPausedError,
+    is_dns_or_connect_error,
+)
+
+PIXABAY_SEARCH_URL = "https://pixabay.com/api/videos/"
+
+
+class PixabayDiskCache:
+    """Lightweight 24-hour file cache for Pixabay search responses (without persisting keys)."""
+
+    def __init__(
+        self,
+        cache_dir: Optional[Path],
+        *,
+        ttl_seconds: int = PIXABAY_CACHE_TTL_SECONDS,
+    ) -> None:
+        self._cache_dir = cache_dir
+        self._ttl_seconds = max(1, int(ttl_seconds))
+
+    @staticmethod
+    def normalize_query(query: str) -> str:
+        return " ".join(query.strip().lower().split())
+
+    def _entry_path(self, query: str, media_type: str = "video") -> Optional[Path]:
+        if self._cache_dir is None:
+            return None
+        normalized = self.normalize_query(query)
+        digest = hashlib.sha256(f"{media_type}:{normalized}".encode("utf-8")).hexdigest()
+        return self._cache_dir / f"{digest}.json"
+
+    def get(self, query: str, *, media_type: str = "video") -> Optional[dict[str, Any]]:
+        path = self._entry_path(query, media_type=media_type)
+        if path is None or not path.exists():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        cached_at = float(data.get("cached_at") or 0.0)
+        if (time.time() - cached_at) > self._ttl_seconds:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return None
+        payload = data.get("payload")
+        return payload if isinstance(payload, dict) else None
+
+    def put(self, query: str, payload: dict[str, Any], *, media_type: str = "video") -> None:
+        path = self._entry_path(query, media_type=media_type)
+        if path is None or self._cache_dir is None:
+            return
+        self._cache_dir.mkdir(parents=True, exist_ok=True)
+        record = {
+            "cached_at": time.time(),
+            "media_type": media_type,
+            "query": self.normalize_query(query),
+            "payload": payload,
+        }
+        serialized = json.dumps(record, ensure_ascii=False)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix="pixabay.",
+            suffix=".tmp",
+            dir=str(self._cache_dir),
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(serialized)
+                handle.flush()
+            os.replace(tmp_path, path)
+        finally:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+
+
+def _redact_secret(text: str, secret: Optional[str]) -> str:
+    if secret and secret.strip():
+        return text.replace(secret.strip(), "***")
+    return text
+
+
+def _parse_retry_after(header_value: Optional[str], attempt: int) -> float:
+    if header_value:
+        try:
+            seconds = float(header_value.strip())
+            if seconds >= 0:
+                return min(seconds, 10.0)
+        except ValueError:
+            pass
+    return min(4.0, 0.5 * (2**attempt))
+
+
+def _rate_limit_exhausted(response: httpx.Response) -> bool:
+    remaining = (response.headers.get("X-RateLimit-Remaining") or "").strip()
+    if remaining:
+        try:
+            return int(float(remaining)) <= 0
+        except ValueError:
+            return False
+    return False
+
+
+async def test_pixabay_slot(
+    slot_id: str,
+    *,
+    settings: StoredSettings,
+    api_key_override: Optional[str] = None,
+    http_client: Optional[httpx.AsyncClient] = None,
+    timeout_sec: float = 12.0,
+) -> TestPixabaySlotResponse:
+    """Run a live key check for one Pixabay API key slot without hitting disk cache or leaking the key."""
+    slot = settings.get_pixabay_slot(slot_id)
+    override_clean = api_key_override.strip() if api_key_override and api_key_override.strip() else None
+    if slot is None and override_clean is None:
+        raise KeyError(slot_id)
+
+    effective_key = override_clean or (slot.api_key.strip() if slot and slot.api_key else "")
+    slot_label = slot.name if slot is not None else slot_id
+    if not effective_key:
+        return TestPixabaySlotResponse(
+            ok=False,
+            slot_id=slot_id,
+            latency_ms=0,
+            message="Pixabay API key is not configured for this slot.",
+        )
+
+    started = time.perf_counter()
+    owns_client = http_client is None
+    client = http_client or create_ipv4_async_client(timeout=timeout_sec)
+    try:
+        response = await client.get(
+            PIXABAY_SEARCH_URL,
+            params={
+                "key": effective_key,
+                "q": "nature",
+                "per_page": 3,
+                "video_type": "film",
+                "safesearch": "true",
+            },
+            headers={"User-Agent": FOXET_USER_AGENT},
+            follow_redirects=True,
+        )
+        elapsed_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
+        if response.status_code == 200:
+            try:
+                body = response.json()
+            except ValueError:
+                return TestPixabaySlotResponse(
+                    ok=False,
+                    slot_id=slot_id,
+                    latency_ms=elapsed_ms,
+                    message=f"{slot_label}: invalid JSON response from Pixabay.",
+                )
+            hits = body.get("hits") if isinstance(body, dict) else None
+            hit_count = len(hits) if isinstance(hits, list) else 0
+            return TestPixabaySlotResponse(
+                ok=True,
+                slot_id=slot_id,
+                latency_ms=elapsed_ms,
+                message=f"Connected to {slot_label} ({hit_count} sample video(s) verified).",
+            )
+        if response.status_code == 429:
+            return TestPixabaySlotResponse(
+                ok=False,
+                slot_id=slot_id,
+                latency_ms=elapsed_ms,
+                message=f"{slot_label} rate limited / quota exhausted (HTTP 429).",
+            )
+        if response.status_code in (400, 401, 403):
+            return TestPixabaySlotResponse(
+                ok=False,
+                slot_id=slot_id,
+                latency_ms=elapsed_ms,
+                message=f"{slot_label} rejected API key (HTTP {response.status_code}).",
+            )
+        body_snippet = _redact_secret(response.text[:140], effective_key)
+        return TestPixabaySlotResponse(
+            ok=False,
+            slot_id=slot_id,
+            latency_ms=elapsed_ms,
+            message=f"{slot_label} failed (HTTP {response.status_code}): {body_snippet}",
+        )
+    except httpx.HTTPError as exc:
+        elapsed_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
+        safe_msg = _redact_secret(format_exception_message(exc), effective_key)
+        return TestPixabaySlotResponse(
+            ok=False,
+            slot_id=slot_id,
+            latency_ms=elapsed_ms,
+            message=f"{slot_label} connection error: {safe_msg}",
+        )
+    finally:
+        if owns_client:
+            await client.aclose()
+
+
+async def fetch_pixabay_payload_with_failover(
+    *,
+    client: httpx.AsyncClient,
+    semaphore: asyncio.Semaphore,
+    slots: list[StoredPixabayKeySlot],
+    cooled_slot_ids: set[str],
+    query: str,
+    sleep_fn: Callable[[float], Awaitable[None]],
+    max_attempts: int = 3,
+    disk_cache: Optional[PixabayDiskCache] = None,
+    circuit_breaker: Optional[ProviderCircuitBreaker] = None,
+    warnings: Optional[list[str]] = None,
+) -> Optional[dict[str, Any]]:
+    """Fetch Pixabay search JSON using the 24h local cache and automatic slot failover."""
+    if disk_cache is not None:
+        cached = disk_cache.get(query, media_type="video")
+        if cached is not None:
+            return cached
+
+    ordered_slots = sorted(slots, key=lambda s: (s.priority, s.id))
+    candidate_slots = [
+        slot
+        for slot in ordered_slots
+        if slot.enabled
+        and slot.api_key
+        and slot.api_key.strip()
+        and slot.id not in cooled_slot_ids
+    ]
+    if not candidate_slots:
+        return None
+
+    last_error: Optional[str] = None
+    attempts = max(1, max_attempts)
+
+    for slot in candidate_slots:
+        if slot.id in cooled_slot_ids:
+            continue
+        api_key = (slot.api_key or "").strip()
+        if not api_key:
+            continue
+
+        has_fallback_slot = any(
+            other.id != slot.id and other.id not in cooled_slot_ids
+            for other in candidate_slots
+        )
+
+        for attempt in range(attempts):
+            response: Optional[httpx.Response] = None
+            async with semaphore:
+                if circuit_breaker is not None and circuit_breaker.is_paused("pixabay"):
+                    raise ProviderPausedError("pixabay")
+                if slot.id in cooled_slot_ids:
+                    break
+                try:
+                    response = await client.get(
+                        PIXABAY_SEARCH_URL,
+                        params={
+                            "key": api_key,
+                            "q": query,
+                            "per_page": 12,
+                            "video_type": "film",
+                            "safesearch": "true",
+                        },
+                        headers={"User-Agent": FOXET_USER_AGENT},
+                        follow_redirects=True,
+                    )
+                except httpx.HTTPError as exc:
+                    err_text = _redact_secret(format_exception_message(exc), api_key)
+                    if is_dns_or_connect_error(exc):
+                        if circuit_breaker is not None:
+                            circuit_breaker.record_connection_failure(
+                                "pixabay", f"pixabay network error: {err_text}"
+                            )
+                        raise ProviderConnectionError(
+                            "pixabay", f"pixabay network error: {err_text}"
+                        ) from exc
+                    last_error = f"{slot.name} network error: {err_text}"
+
+            if response is None:
+                if attempt + 1 < attempts:
+                    await sleep_fn(_parse_retry_after(None, attempt))
+                    continue
+                if warnings is not None and last_error:
+                    warnings.append(last_error)
+                break
+
+            if response.status_code == 200:
+                payload = response.json()
+                if isinstance(payload, dict) and disk_cache is not None:
+                    disk_cache.put(query, payload, media_type="video")
+                if _rate_limit_exhausted(response):
+                    cooled_slot_ids.add(slot.id)
+                    if warnings is not None:
+                        note = (
+                            f"{slot.name} quota exhausted (X-RateLimit-Remaining: 0); failing over to next slot."
+                            if has_fallback_slot
+                            else f"{slot.name} quota exhausted (X-RateLimit-Remaining: 0); paused for remaining queries."
+                        )
+                        warnings.append(note)
+                return payload if isinstance(payload, dict) else {"hits": []}
+
+            if response.status_code in (400, 401, 403):
+                cooled_slot_ids.add(slot.id)
+                if warnings is not None:
+                    msg = (
+                        f"{slot.name} rejected API key (HTTP {response.status_code}); failing over to next slot."
+                        if has_fallback_slot
+                        else f"{slot.name} rejected API key (HTTP {response.status_code})."
+                    )
+                    warnings.append(msg)
+                break
+
+            if response.status_code == 429 or _rate_limit_exhausted(response):
+                if has_fallback_slot:
+                    cooled_slot_ids.add(slot.id)
+                    if warnings is not None:
+                        warnings.append(
+                            f"{slot.name} rate limited (HTTP {response.status_code}); failing over to next Pixabay key."
+                        )
+                    break
+                if attempt + 1 < attempts:
+                    delay = _parse_retry_after(response.headers.get("Retry-After"), attempt)
+                    await sleep_fn(delay)
+                    continue
+                cooled_slot_ids.add(slot.id)
+                if warnings is not None:
+                    warnings.append(
+                        f"{slot.name} rate limited (HTTP {response.status_code}); paused for this job."
+                    )
+                break
+
+            if response.status_code == 503 or response.status_code >= 500:
+                last_error = f"{slot.name} unavailable (HTTP {response.status_code})."
+                if attempt + 1 < attempts and not (has_fallback_slot and attempt >= 0):
+                    delay = _parse_retry_after(response.headers.get("Retry-After"), attempt)
+                    await sleep_fn(delay)
+                    continue
+                cooled_slot_ids.add(slot.id)
+                if warnings is not None:
+                    msg = (
+                        f"{slot.name} server error (HTTP {response.status_code}); failing over to next Pixabay key."
+                        if has_fallback_slot
+                        else f"{slot.name} failed (HTTP {response.status_code})."
+                    )
+                    warnings.append(msg)
+                break
+
+            body_text = _redact_secret(response.text[:160], api_key)
+            if warnings is not None:
+                warnings.append(f"{slot.name} search failed (HTTP {response.status_code}): {body_text}")
+            break
+
+    return None

@@ -31,6 +31,7 @@ from app.models.settings import (
     TestAIProviderRequest,
     TestAIProviderResponse,
 )
+from app.services.http_client import create_ipv4_async_client, format_exception_message
 
 OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
 GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
@@ -259,7 +260,7 @@ class LLMRouterSession:
                 try:
                     discovered = await self.router._discover_ollama_model(slot)
                 except Exception as exc:
-                    safe_err = _scrub_secret(str(exc), slot.api_key)
+                    safe_err = _scrub_secret(format_exception_message(exc), slot.api_key)
                     self.mark_cooldown(slot, safe_err)
                     attempt_errors.append(f"{slot.id}: {safe_err}")
                     continue
@@ -285,7 +286,7 @@ class LLMRouterSession:
                 self.resolved_models[slot.id] = used_model
                 return parsed, slot.id, slot.provider, used_model
             except Exception as exc:
-                safe_err = _scrub_secret(str(exc), slot.api_key)
+                safe_err = _scrub_secret(format_exception_message(exc), slot.api_key)
                 self.mark_cooldown(slot, safe_err)
                 attempt_errors.append(f"{slot.id}: {safe_err}")
 
@@ -400,7 +401,7 @@ class LLMRouter:
             )
         except Exception as exc:
             elapsed_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
-            safe_msg = _scrub_secret(str(exc), merged_slot.api_key) or exc.__class__.__name__
+            safe_msg = _scrub_secret(format_exception_message(exc), merged_slot.api_key) or exc.__class__.__name__
             return TestAIProviderResponse(
                 ok=False,
                 slot_id=merged_slot.id,
@@ -424,12 +425,7 @@ class LLMRouter:
     async def _get_http_client(self, timeout_sec: float) -> tuple[httpx.AsyncClient, bool]:
         if self._http_client is not None:
             return self._http_client, False
-        client = httpx.AsyncClient(
-            timeout=timeout_sec,
-            follow_redirects=True,
-            headers={"User-Agent": FOXET_USER_AGENT},
-        )
-        return client, True
+        return create_ipv4_async_client(timeout=timeout_sec), True
 
     async def _discover_ollama_model(
         self,

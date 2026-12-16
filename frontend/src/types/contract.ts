@@ -170,6 +170,35 @@ export interface PublicAIProviderSlot {
   base_url: string | null;
 }
 
+export interface PublicPixabayKeySlot {
+  id: string;
+  name: string;
+  enabled: boolean;
+  priority: number;
+  configured: boolean;
+  masked_key: string | null;
+}
+
+export interface PixabayKeySlotUpdate {
+  id: string;
+  name?: string;
+  enabled?: boolean;
+  priority?: number;
+  api_key?: string | null;
+  delete?: boolean;
+}
+
+export interface TestPixabaySlotRequest {
+  api_key?: string | null;
+}
+
+export interface TestPixabaySlotResponse {
+  ok: boolean;
+  slot_id: string;
+  latency_ms: number;
+  message: string;
+}
+
 export interface PacingSections {
   best_until_min: number;
   better_until_min: number;
@@ -184,6 +213,7 @@ export interface SettingsResponse {
     europeana: ApiKeyStatus;
     gemini: ApiKeyStatus;
   };
+  pixabay_key_slots?: PublicPixabayKeySlot[];
   ai_providers?: PublicAIProviderSlot[];
   enable_real_photos?: boolean;
   ai_clip_verification?: boolean;
@@ -200,6 +230,7 @@ export interface SettingsResponse {
 export interface SettingsUpdateRequest {
   coverr_api_key?: string | null;
   pixabay_api_key?: string | null;
+  pixabay_key_slots?: PixabayKeySlotUpdate[];
   smithsonian_api_key?: string | null;
   europeana_api_key?: string | null;
   ai_providers?: AIProviderSlotUpdate[];

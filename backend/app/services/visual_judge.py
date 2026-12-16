@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.config import FOXET_USER_AGENT
 from app.models.timeline import MediaClip, VideoFormat, VisualScoringMode
+from app.services.http_client import create_ipv4_async_client
 from app.services.llm_router import LLMRouterSession, VisionImageInput
 from app.services.pacing import PacedScene
 from app.services.photo_providers import is_non_photo_or_artwork, scene_requests_artwork
@@ -208,48 +209,62 @@ def compute_lite_match_score(
     theme_set = set(theme_tokens)
     context_set = set(context_tokens)
 
-    # Disambiguate vague words like "giant" / "back" — don't give full query credit if ONLY a vague modifier matched
-    # while concrete topic words and story_theme words are completely missing.
+    # Disambiguate vague words like "giant" / "back" — don't give query credit if ONLY a vague modifier matched.
     concrete_query_set = {tok for tok in query_set if tok not in GENERIC_VAGUE_WORDS}
     active_query_set = concrete_query_set or query_set
+    concrete_context_set = {tok for tok in context_set if tok not in GENERIC_VAGUE_WORDS} or context_set
 
     if clip_set and active_query_set:
         concrete_hits = len(active_query_set & clip_set) / len(active_query_set)
         theme_hits = (len(theme_set & clip_set) / len(theme_set)) if theme_set else 0.0
-        context_hits = (len(context_set & clip_set) / len(context_set)) if context_set else 0.0
+        context_hits = (
+            len(concrete_context_set & clip_set) / len(concrete_context_set)
+            if concrete_context_set
+            else 0.0
+        )
 
         q_bi = _bigrams(primary_query_tokens)
         c_bi = _bigrams(clip_tokens)
         bigram_overlap = (len(q_bi & c_bi) / len(q_bi)) if q_bi else 0.0
 
-        raw_relevance = (
-            0.55 * concrete_hits
-            + 0.20 * theme_hits
-            + 0.15 * context_hits
-            + 0.10 * bigram_overlap
-        )
-
-        # Penalize clips with descriptive off-theme titles that share zero concrete query/theme overlap.
-        if concrete_hits == 0.0 and theme_hits == 0.0:
-            relevance_score = 0.06 + 0.10 * context_hits
+        # Topic overlap must come from scene query / spoken context; pure theme or aspect/resolution cannot rescue zero match.
+        if concrete_hits == 0.0 and context_hits == 0.0:
+            topic_relevance = 0.0
         else:
-            relevance_score = 0.35 + 0.65 * min(1.0, raw_relevance)
-    elif clip_set:
-        relevance_score = 0.18
+            topic_relevance = min(
+                1.0,
+                0.65 * concrete_hits
+                + 0.25 * context_hits
+                + 0.10 * bigram_overlap
+                + 0.15 * theme_hits,
+            )
+    elif clip_set and concrete_context_set:
+        topic_relevance = min(1.0, 0.50 * (len(concrete_context_set & clip_set) / len(concrete_context_set)))
     else:
-        relevance_score = 0.15
+        topic_relevance = 0.0
 
     # Reject artwork/engravings/paintings unless scene or story theme explicitly requests art.
     allow_artwork = scene_requests_artwork(spoken_line, story_theme, plan.visual_query)
     if not allow_artwork and is_non_photo_or_artwork(searchable_text, allow_artwork=False):
-        relevance_score = min(relevance_score, 0.05)
+        topic_relevance = 0.0
 
     # Extra off-theme penalty if clip carries obvious misleading stock words absent from spoken line & theme.
     clip_text_lower = searchable_text.lower()
     expected_text_lower = f"{plan.visual_query} {story_theme or ''} {spoken_line}".lower()
     if _OFF_THEME_MISMATCH_RE.search(clip_text_lower) and not _OFF_THEME_MISMATCH_RE.search(expected_text_lower):
-        relevance_score = min(relevance_score, 0.05)
+        topic_relevance = 0.0
 
+    # Hard semantic/topic gate: zero/low topic relevance is capped <= 0.25 regardless of HD/aspect/duration/video bonuses.
+    if topic_relevance < 0.15:
+        gated = (
+            0.08 * aspect_score
+            + 0.05 * resolution_score
+            + 0.04 * duration_score
+            + 0.50 * topic_relevance
+        )
+        return round(min(0.25, max(0.0, gated)), 4)
+
+    relevance_score = min(1.0, 0.18 + 0.82 * topic_relevance)
     base = (
         0.10 * aspect_score
         + 0.07 * resolution_score
@@ -259,12 +274,12 @@ def compute_lite_match_score(
 
     # Accuracy-locked media-type preference: only reward preferred media type when topic relevance >= 0.35.
     if plan.preferred_media_type == "real_photo":
-        if clip.media_type == "image" and relevance_score >= 0.35:
+        if clip.media_type == "image" and topic_relevance >= 0.35:
             base += 0.06
         elif clip.media_type == "video":
             base -= 0.08
     else:
-        if clip.media_type == "video" and relevance_score >= 0.35:
+        if clip.media_type == "video" and topic_relevance >= 0.35:
             base += 0.05
 
     return round(min(1.0, max(0.0, base)), 4)
@@ -304,11 +319,7 @@ async def _load_image_bytes(
             resp = await http_client.get(url, headers=headers, follow_redirects=True)
             resp.raise_for_status()
             return resp.content
-        async with httpx.AsyncClient(
-            timeout=10.0,
-            follow_redirects=True,
-            headers=headers,
-        ) as client:
+        async with create_ipv4_async_client(timeout=10.0, headers=headers) as client:
             resp = await client.get(url)
             resp.raise_for_status()
             return resp.content

@@ -226,8 +226,7 @@ async def test_low_match_score_sets_needs_review_true() -> None:
     assert match.needs_review is True
     assert match.selected_clip is None
     assert match.review_reason is not None
-    assert len(match.alternates) >= 1
-    assert match.alternates[0].match_score < 0.45
+    assert match.alternates == []
 
 
 @pytest.mark.asyncio

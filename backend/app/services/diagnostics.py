@@ -100,9 +100,14 @@ async def build_sanitized_diagnostics(
         for slot in stored.ai_providers
     )
 
+    pixabay_configured = any(
+        bool(slot.api_key and slot.api_key.strip())
+        for slot in stored.pixabay_key_slots
+    ) or bool(stored.pixabay_api_key and stored.pixabay_api_key.strip())
+
     settings_summary = DiagnosticsSettingsSummary(
         coverr_configured=bool(stored.coverr_api_key and stored.coverr_api_key.strip()),
-        pixabay_configured=bool(stored.pixabay_api_key and stored.pixabay_api_key.strip()),
+        pixabay_configured=pixabay_configured,
         smithsonian_configured=bool(
             stored.smithsonian_api_key and stored.smithsonian_api_key.strip()
         ),

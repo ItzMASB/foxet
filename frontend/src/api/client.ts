@@ -15,6 +15,8 @@ import type {
   SettingsUpdateRequest,
   TestAIProviderRequest,
   TestAIProviderResponse,
+  TestPixabaySlotRequest,
+  TestPixabaySlotResponse,
   Timeline,
 } from "../types/contract";
 
@@ -255,4 +257,23 @@ export async function testAiSlot(
     throw new Error(await parseErrorDetail(response, "Failed to test AI provider"));
   }
   return (await response.json()) as TestAIProviderResponse;
+}
+
+export async function testPixabaySlot(
+  slotId: string,
+  payload?: TestPixabaySlotRequest,
+): Promise<TestPixabaySlotResponse> {
+  const hasPayload = payload && Object.keys(payload).length > 0;
+  const response = await fetch(
+    `/api/settings/test-pixabay/${encodeURIComponent(slotId)}`,
+    {
+      method: "POST",
+      headers: hasPayload ? { "Content-Type": "application/json" } : undefined,
+      body: hasPayload ? JSON.stringify(payload) : undefined,
+    },
+  );
+  if (!response.ok) {
+    throw new Error(await parseErrorDetail(response, "Failed to test Pixabay key"));
+  }
+  return (await response.json()) as TestPixabaySlotResponse;
 }

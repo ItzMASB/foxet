@@ -20,6 +20,16 @@ function makeSettings(): SettingsResponse {
       europeana: { configured: false, masked: null },
       gemini: { configured: true, masked: "••••••••4321" },
     },
+    pixabay_key_slots: [
+      {
+        id: "pixabay_1",
+        name: "Pixabay #1",
+        enabled: true,
+        priority: 1,
+        configured: true,
+        masked_key: "••••••••8901",
+      },
+    ],
     ai_providers: [
       {
         id: "gemini_1",
@@ -137,6 +147,42 @@ function installSettingsFetchMock(initialState: SettingsResponse) {
       if (body.coverr_api_key) next.keys.coverr = { configured: true, masked: "••••cvrr" };
       if (body.smithsonian_api_key) next.keys.smithsonian = { configured: true, masked: "••••smth" };
       if (body.europeana_api_key) next.keys.europeana = { configured: true, masked: "••••euro" };
+      if (body.pixabay_key_slots) {
+        const list = next.pixabay_key_slots ?? [];
+        for (const patch of body.pixabay_key_slots) {
+          const existingIdx = list.findIndex((s) => s.id === patch.id);
+          if (patch.delete) {
+            if (existingIdx >= 0) list.splice(existingIdx, 1);
+            continue;
+          }
+          if (existingIdx < 0) {
+            list.push({
+              id: patch.id,
+              name: patch.name ?? patch.id,
+              enabled: patch.enabled ?? true,
+              priority: patch.priority ?? list.length + 1,
+              configured: Boolean(patch.api_key),
+              masked_key: patch.api_key ? `••••••••${patch.api_key.slice(-4)}` : null,
+            });
+            continue;
+          }
+          const target = list[existingIdx];
+          if (typeof patch.enabled === "boolean") target.enabled = patch.enabled;
+          if (typeof patch.priority === "number") target.priority = patch.priority;
+          if (patch.api_key === "") {
+            target.configured = false;
+            target.masked_key = null;
+          } else if (patch.api_key) {
+            target.configured = true;
+            target.masked_key = `••••••••${patch.api_key.slice(-4)}`;
+          }
+        }
+        list.sort((a, b) => a.priority - b.priority);
+        list.forEach((slot, idx) => {
+          slot.priority = idx + 1;
+        });
+        next.pixabay_key_slots = list;
+      }
       if (body.ai_providers && next.ai_providers) {
         for (const patch of body.ai_providers) {
           const target = next.ai_providers.find((s) => s.id === patch.id);
@@ -176,6 +222,18 @@ function installSettingsFetchMock(initialState: SettingsResponse) {
       });
     }
 
+    if (url.startsWith("/api/settings/test-pixabay/")) {
+      const bodyStr = init?.body ? String(init.body) : null;
+      testCalls.push({ url, body: bodyStr });
+      const slotId = url.split("/").pop() ?? "pixabay_1";
+      return jsonResponse({
+        ok: true,
+        slot_id: slotId,
+        latency_ms: 95,
+        message: `Connected to ${slotId} (3 sample video(s) verified).`,
+      });
+    }
+
     throw new Error(`Unexpected fetch ${url}`);
   });
 
@@ -187,10 +245,12 @@ describe("SettingsScreen 2-column page", () => {
     vi.restoreAllMocks();
   });
 
-  it("renders stock/archive keys, 7 AI slots, no-key archive info, and never mentions Pexels", () => {
+  it("renders stock/archive keys, Pixabay slots, 7 AI slots, no-key archive info, and never mentions Pexels", () => {
     render(<SettingsScreen settings={makeSettings()} onSettingsSaved={vi.fn()} />);
 
-    expect(screen.getByLabelText("Pixabay API Key")).toBeInTheDocument();
+    expect(screen.getByTestId("pixabay-slot-pixabay_1")).toBeInTheDocument();
+    expect(screen.getByLabelText("Pixabay #1 API Key")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Add Pixabay Key/i })).toBeInTheDocument();
     expect(screen.getByLabelText("Coverr API Key")).toBeInTheDocument();
     expect(screen.getByText("Videos by Coverr")).toBeInTheDocument();
     expect(screen.getByLabelText(/Smithsonian API Key/i)).toBeInTheDocument();
@@ -204,6 +264,79 @@ describe("SettingsScreen 2-column page", () => {
     expect(screen.getByTestId("ai-slot-ollama")).toBeInTheDocument();
 
     expect(screen.queryByText(/pexels/i)).not.toBeInTheDocument();
+  });
+
+  it("adds, tests (saved vs unsaved), saves, toggles, reorders, and removes multiple Pixabay key slots", async () => {
+    const mock = installSettingsFetchMock(makeSettings());
+    const onSettingsSaved = vi.fn();
+    const user = userEvent.setup();
+    const { rerender } = render(
+      <SettingsScreen settings={mock.getState()} onSettingsSaved={onSettingsSaved} />,
+    );
+
+    // Test saved Pixabay #1 with blank input -> omits body
+    await user.click(screen.getByRole("button", { name: "Test Pixabay #1" }));
+    await waitFor(() =>
+      expect(screen.getByText(/OK · 95ms · Connected to pixabay_1/)).toBeInTheDocument(),
+    );
+    expect(mock.testCalls[0]).toEqual({
+      url: "/api/settings/test-pixabay/pixabay_1",
+      body: null,
+    });
+
+    // Add Pixabay #2, test unsaved typed key, then save
+    await user.click(screen.getByRole("button", { name: /Add Pixabay Key/i }));
+    const pixSlot2 = screen.getByTestId("pixabay-slot-pixabay_2");
+    await user.type(within(pixSlot2).getByLabelText("Pixabay #2 API Key"), "pix_unsaved_99");
+    await user.click(screen.getByRole("button", { name: "Test Pixabay #2" }));
+    await waitFor(() => expect(mock.testCalls).toHaveLength(2));
+    expect(mock.testCalls[1].url).toBe("/api/settings/test-pixabay/pixabay_2");
+    expect(JSON.parse(mock.testCalls[1].body!)).toEqual({ api_key: "pix_unsaved_99" });
+
+    await user.click(screen.getByRole("button", { name: "Save Pixabay #2" }));
+    await waitFor(() =>
+      expect(
+        mock.putPayloads.some(
+          (p) =>
+            Array.isArray(p.pixabay_key_slots) &&
+            p.pixabay_key_slots.some((s) => s.id === "pixabay_2" && s.api_key === "pix_unsaved_99"),
+        ),
+      ).toBe(true),
+    );
+    rerender(
+      <SettingsScreen settings={mock.getState()} onSettingsSaved={onSettingsSaved} />,
+    );
+
+    // Toggle Pixabay #1 Off and Move Pixabay #2 up to Priority 1
+    await user.click(screen.getByRole("switch", { name: "Toggle Pixabay #1" }));
+    rerender(
+      <SettingsScreen settings={mock.getState()} onSettingsSaved={onSettingsSaved} />,
+    );
+    await user.click(screen.getByRole("button", { name: "Move Pixabay #2 up" }));
+    await waitFor(() =>
+      expect(
+        mock.putPayloads.some(
+          (p) =>
+            Array.isArray(p.pixabay_key_slots) &&
+            p.pixabay_key_slots.some((s) => s.id === "pixabay_2" && s.priority === 1),
+        ),
+      ).toBe(true),
+    );
+    rerender(
+      <SettingsScreen settings={mock.getState()} onSettingsSaved={onSettingsSaved} />,
+    );
+
+    // Remove Pixabay #2 sends delete: true
+    await user.click(screen.getByRole("button", { name: "Remove Pixabay #2" }));
+    await waitFor(() =>
+      expect(
+        mock.putPayloads.some(
+          (p) =>
+            Array.isArray(p.pixabay_key_slots) &&
+            p.pixabay_key_slots.some((s) => s.id === "pixabay_2" && s.delete === true),
+        ),
+      ).toBe(true),
+    );
   });
 
   it("saves Coverr, Smithsonian, and Europeana keys", async () => {

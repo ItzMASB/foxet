@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 import re
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Optional
@@ -14,10 +15,11 @@ from app.config import (
     DEFAULT_VISUAL_SCORING_MODE,
     FOXET_USER_AGENT,
     LOW_MATCH_SCORE_THRESHOLD,
+    MIN_ALTERNATE_SCORE_THRESHOLD,
     MIN_ALTERNATES_PER_SCENE,
     MIN_HD_RESOLUTION_BY_FORMAT,
 )
-from app.models.settings import StoredSettings
+from app.models.settings import StoredPixabayKeySlot, StoredSettings
 from app.models.timeline import (
     GenerationSettings,
     MediaClip,
@@ -27,6 +29,7 @@ from app.models.timeline import (
     VisualScoringMode,
 )
 from app.services.coverr_provider import CoverrQuotaExceededError, search_coverr
+from app.services.http_client import create_ipv4_async_client, format_exception_message
 from app.services.licensing import normalize_commercial_license
 from app.services.llm_router import LLMRouterSession
 from app.services.pacing import PacedScene
@@ -44,10 +47,12 @@ from app.services.photo_providers import (
     search_wikimedia,
     search_wikipedia,
 )
+from app.services.pixabay_provider import (
+    PixabayDiskCache,
+    fetch_pixabay_payload_with_failover,
+)
 from app.services.story import SceneVisualPlan
 from app.services.visual_judge import VisualJudge
-
-PIXABAY_SEARCH_URL = "https://pixabay.com/api/videos/"
 
 TARGET_ASPECT_RATIOS: dict[VideoFormat, float] = {
     "16:9": 16.0 / 9.0,
@@ -330,6 +335,7 @@ class MediaSearchService:
         default_visual_scoring_mode: VisualScoringMode = DEFAULT_VISUAL_SCORING_MODE,
         max_attempts: int = 3,
         max_concurrency_per_provider: int = 3,
+        cache_dir: Optional[Path] = None,
     ) -> None:
         self._http_client = http_client
         self._sleep_fn = sleep_fn or asyncio.sleep
@@ -337,6 +343,7 @@ class MediaSearchService:
         self._default_visual_scoring_mode: VisualScoringMode = default_visual_scoring_mode
         self._max_attempts = max(1, max_attempts)
         self._max_concurrency = max(1, max_concurrency_per_provider)
+        self._cache_dir = cache_dir
 
     async def _request_with_retry(
         self,
@@ -371,7 +378,7 @@ class MediaSearchService:
                         follow_redirects=True,
                     )
                 except httpx.HTTPError as exc:
-                    err_text = str(exc)
+                    err_text = format_exception_message(exc)
                     if secret_to_redact:
                         err_text = err_text.replace(secret_to_redact, "***")
                     if is_dns_or_connect_error(exc):
@@ -410,43 +417,6 @@ class MediaSearchService:
 
         raise RuntimeError(last_error or f"{provider} search failed.")
 
-    async def _search_pixabay(
-        self,
-        client: httpx.AsyncClient,
-        semaphore: asyncio.Semaphore,
-        disabled_providers: set[MediaProvider],
-        api_key: str,
-        query: str,
-        keywords: list[str],
-        scene_duration: float,
-        video_format: VideoFormat,
-        *,
-        circuit_breaker: Optional[ProviderCircuitBreaker] = None,
-    ) -> list[MediaClip]:
-        payload = await self._request_with_retry(
-            client,
-            semaphore,
-            disabled_providers,
-            "pixabay",
-            PIXABAY_SEARCH_URL,
-            params={
-                "key": api_key,
-                "q": query,
-                "per_page": 12,
-                "video_type": "film",
-                "safesearch": "true",
-            },
-            secret_to_redact=api_key,
-            circuit_breaker=circuit_breaker,
-        )
-        return _normalize_pixabay_videos(
-            payload,
-            scene_duration=scene_duration,
-            query=query,
-            keywords=keywords,
-            video_format=video_format,
-        )
-
     async def search_scenes(
         self,
         scenes: list[PacedScene],
@@ -456,13 +426,21 @@ class MediaSearchService:
         *,
         story_theme: Optional[str] = None,
         router_session: Optional[LLMRouterSession] = None,
+        cache_dir: Optional[Path] = None,
     ) -> MediaSearchBatchResult:
-        """Query Coverr, Pixabay, and archival photo providers with video-first accuracy lock and circuit-breaker."""
+        """Query Coverr, Pixabay (multi-slot + 24h cache), and archival photo providers with video-first accuracy lock."""
         coverr_key = (stored_settings.coverr_api_key or "").strip()
-        pixabay_key = (stored_settings.pixabay_api_key or "").strip()
+        active_pixabay_slots: list[StoredPixabayKeySlot] = stored_settings.active_pixabay_slots()
         smithsonian_key = (stored_settings.smithsonian_api_key or "").strip()
         europeana_key = (stored_settings.europeana_api_key or "").strip()
         enable_real_photos = bool(stored_settings.enable_real_photos)
+
+        effective_cache_dir = cache_dir if cache_dir is not None else self._cache_dir
+        pixabay_disk_cache = (
+            PixabayDiskCache(effective_cache_dir)
+            if effective_cache_dir is not None
+            else None
+        )
 
         scoring_mode: VisualScoringMode
         if stored_settings.visual_scoring_mode is not None:
@@ -481,7 +459,7 @@ class MediaSearchService:
         )
         has_any_archive_key = enable_real_photos and bool(smithsonian_key or europeana_key)
 
-        if not coverr_key and not pixabay_key and not any_real_photo_scene and not has_any_archive_key:
+        if not coverr_key and not active_pixabay_slots and not any_real_photo_scene and not has_any_archive_key:
             return MediaSearchBatchResult(
                 matches_by_scene_id={
                     scene.id: SceneMediaMatch(
@@ -500,12 +478,13 @@ class MediaSearchService:
             )
 
         warnings: list[str] = []
-        if not coverr_key and not pixabay_key and (any_real_photo_scene or has_any_archive_key):
+        if not coverr_key and not active_pixabay_slots and (any_real_photo_scene or has_any_archive_key):
             warnings.append(
                 "Neither Coverr nor Pixabay API key is configured; querying real-photo archive providers only."
             )
 
         disabled_providers: set[MediaProvider] = set()
+        cooled_pixabay_slot_ids: set[str] = set()
         circuit_breaker = ProviderCircuitBreaker(max_connection_failures=2)
         providers_used: set[MediaProvider] = set()
         all_providers: tuple[MediaProvider, ...] = (
@@ -522,6 +501,7 @@ class MediaSearchService:
             provider: asyncio.Semaphore(self._max_concurrency)
             for provider in all_providers
         }
+        pixabay_payload_cache: dict[str, asyncio.Future[Optional[dict[str, Any]]]] = {}
         # In-flight per-job query cache keyed by (provider, normalized_query, extra_key)
         query_cache: dict[tuple[MediaProvider, str, str], asyncio.Future[list[MediaClip]]] = {}
 
@@ -721,9 +701,13 @@ class MediaSearchService:
                         warnings.append(f"{provider} rejected API key (HTTP {outcome.response.status_code}).")
                     elif isinstance(outcome, Exception):
                         if is_dns_or_connect_error(outcome):
-                            circuit_breaker.record_connection_failure(provider, str(outcome))
+                            circuit_breaker.record_connection_failure(
+                                provider, format_exception_message(outcome)
+                            )
                         else:
-                            warnings.append(f"{provider} search warning for query '{stock_query}': {outcome}")
+                            warnings.append(
+                                f"{provider} search warning for query '{stock_query}': {format_exception_message(outcome)}"
+                            )
                     else:
                         collected.extend(outcome)
 
@@ -740,9 +724,20 @@ class MediaSearchService:
             ]
 
             # Conserve Pixabay quota: skip Pixabay when Coverr already returned enough qualifying HD videos unless forced.
+            has_usable_pixabay_slot = any(
+                s.id not in cooled_pixabay_slot_ids for s in active_pixabay_slots
+            )
+            has_cached_pixabay = (
+                PixabayDiskCache.normalize_query(stock_query) in pixabay_payload_cache
+                or (
+                    pixabay_disk_cache is not None
+                    and pixabay_disk_cache.get(stock_query, media_type="video") is not None
+                )
+            )
             should_query_pixabay = (
                 include_stock
-                and bool(pixabay_key)
+                and bool(active_pixabay_slots)
+                and (has_usable_pixabay_slot or has_cached_pixabay)
                 and "pixabay" not in disabled_providers
                 and not circuit_breaker.is_paused("pixabay")
                 and (force_pixabay or len(qualifying_videos_so_far) < 1 + MIN_ALTERNATES_PER_SCENE)
@@ -750,23 +745,35 @@ class MediaSearchService:
             if should_query_pixabay:
                 providers_used.add("pixabay")
                 try:
-                    pixabay_clips = await _cached_call(
-                        "pixabay",
-                        stock_query,
-                        f"{settings.format}:{round(scene_duration, 1)}",
-                        lambda q=stock_query, kw=keywords, dur=scene_duration: self._search_pixabay(
-                            client,
-                            semaphores["pixabay"],
-                            disabled_providers,
-                            pixabay_key,
-                            q,
-                            kw,
-                            dur,
-                            settings.format,
-                            circuit_breaker=circuit_breaker,
-                        ),
-                    )
-                    collected.extend(pixabay_clips)
+                    normalized_q = PixabayDiskCache.normalize_query(stock_query)
+                    payload_future = pixabay_payload_cache.get(normalized_q)
+                    if payload_future is None:
+                        payload_future = asyncio.ensure_future(
+                            fetch_pixabay_payload_with_failover(
+                                client=client,
+                                semaphore=semaphores["pixabay"],
+                                slots=active_pixabay_slots,
+                                cooled_slot_ids=cooled_pixabay_slot_ids,
+                                query=stock_query,
+                                sleep_fn=self._sleep_fn,
+                                max_attempts=self._max_attempts,
+                                disk_cache=pixabay_disk_cache,
+                                circuit_breaker=circuit_breaker,
+                                warnings=warnings,
+                            )
+                        )
+                        pixabay_payload_cache[normalized_q] = payload_future
+                    pixabay_payload = await payload_future
+                    if pixabay_payload:
+                        collected.extend(
+                            _normalize_pixabay_videos(
+                                pixabay_payload,
+                                scene_duration=scene_duration,
+                                query=stock_query,
+                                keywords=keywords,
+                                video_format=settings.format,
+                            )
+                        )
                 except ProviderAuthError as exc:
                     disabled_providers.add("pixabay")
                     warnings.append(str(exc))
@@ -774,9 +781,13 @@ class MediaSearchService:
                     pass
                 except Exception as exc:
                     if is_dns_or_connect_error(exc):
-                        circuit_breaker.record_connection_failure("pixabay", str(exc))
+                        circuit_breaker.record_connection_failure(
+                            "pixabay", format_exception_message(exc)
+                        )
                     else:
-                        warnings.append(f"pixabay search warning for query '{stock_query}': {exc}")
+                        warnings.append(
+                            f"pixabay search warning for query '{stock_query}': {format_exception_message(exc)}"
+                        )
 
             return [
                 clip
@@ -795,7 +806,7 @@ class MediaSearchService:
         ) -> tuple[str, list[MediaClip]]:
             plan = visual_plans[scene.id]
             photo_query = (plan.entity_focus or plan.visual_query).strip()
-            has_stock_keys = bool(coverr_key or pixabay_key)
+            has_stock_keys = bool(coverr_key or active_pixabay_slots)
             is_real_photo_scene = plan.preferred_media_type == "real_photo"
             allow_artwork = scene_requests_artwork(scene.spoken_line, story_theme, plan.visual_query)
             allow_museums = is_real_photo_scene or _is_historical_or_cultural_context(
@@ -874,7 +885,7 @@ class MediaSearchService:
             # Accuracy-locked Pass 2 fallback:
             # - "video" scenes without a passing video (>= 0.45) escalate to Pixabay (if skipped), fallback_query stock, and accurate HD photos.
             # - "real_photo" scenes below threshold escalate to fallback_query.
-            has_stock_keys = bool(coverr_key or pixabay_key)
+            has_stock_keys = bool(coverr_key or active_pixabay_slots)
             second_pass_scenes: list[PacedScene] = []
             for scene in scenes:
                 pool = judged_pools.get(scene.id, [])
@@ -927,7 +938,7 @@ class MediaSearchService:
                                     spoken_line=scene.spoken_line,
                                     keywords=plan.visual_keywords,
                                     scene_duration=scene.duration_sec,
-                                    include_stock=bool(pixabay_key),
+                                    include_stock=bool(active_pixabay_slots),
                                     include_photos=enable_real_photos,
                                     allow_artwork=allow_artwork,
                                     allow_museum_archives=allow_museums,
@@ -1011,9 +1022,8 @@ class MediaSearchService:
         if self._http_client is not None:
             judged_pools = await _execute_searches(self._http_client)
         else:
-            async with httpx.AsyncClient(
+            async with create_ipv4_async_client(
                 timeout=20.0,
-                follow_redirects=True,
                 headers={"User-Agent": FOXET_USER_AGENT},
             ) as managed_client:
                 judged_pools = await _execute_searches(managed_client)
@@ -1086,7 +1096,8 @@ class MediaSearchService:
             remaining = [
                 candidate
                 for candidate in ordered_pool
-                if selected_clip is None or candidate.id != selected_clip.id
+                if (selected_clip is None or candidate.id != selected_clip.id)
+                and candidate.match_score >= MIN_ALTERNATE_SCORE_THRESHOLD
             ]
             remaining_sorted = sorted(
                 remaining,

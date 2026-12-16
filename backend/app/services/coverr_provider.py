@@ -9,6 +9,7 @@ import httpx
 
 from app.config import FOXET_USER_AGENT
 from app.models.timeline import MediaClip, SourceAttribution, VideoFormat
+from app.services.http_client import create_ipv4_async_client, format_exception_message
 from app.services.licensing import normalize_commercial_license
 
 COVERR_VIDEOS_URL = "https://api.coverr.co/videos"
@@ -216,7 +217,7 @@ async def search_coverr(
                     follow_redirects=True,
                 )
             except httpx.HTTPError as exc:
-                last_error = exc
+                last_error = RuntimeError(f"coverr network error: {format_exception_message(exc)}")
                 response = None
             else:
                 if response.status_code == 429:
@@ -295,9 +296,5 @@ async def fetch_coverr_fresh_download_url(
     if http_client is not None:
         return await _fetch(http_client)
 
-    async with httpx.AsyncClient(
-        timeout=20.0,
-        follow_redirects=True,
-        headers={"User-Agent": FOXET_USER_AGENT},
-    ) as managed_client:
+    async with create_ipv4_async_client(timeout=20.0) as managed_client:
         return await _fetch(managed_client)

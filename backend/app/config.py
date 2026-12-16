@@ -36,7 +36,10 @@ MIN_HD_RESOLUTION_BY_FORMAT: dict[str, tuple[int, int]] = {
 }
 
 LOW_MATCH_SCORE_THRESHOLD = 0.45
+MIN_ALTERNATE_SCORE_THRESHOLD = 0.35
+MIN_ALTERNATE_MIN_SCORE = MIN_ALTERNATE_SCORE_THRESHOLD
 MIN_ALTERNATES_PER_SCENE = 3
+PIXABAY_CACHE_TTL_SECONDS = 24 * 60 * 60
 ALLOWED_AUDIO_EXTENSIONS: frozenset[str] = frozenset({".mp3", ".wav"})
 
 
@@ -192,11 +195,20 @@ class AppConfig:
     def ffmpeg_cache_file(self) -> Path:
         return self.data_dir / "ffmpeg_benchmark_cache.json"
 
+    @property
+    def cache_dir(self) -> Path:
+        return self.data_dir / "cache"
+
+    @property
+    def pixabay_cache_dir(self) -> Path:
+        return self.cache_dir / "pixabay"
+
     def ensure_directories(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
         self.projects_dir.mkdir(parents=True, exist_ok=True)
         self.exports_dir.mkdir(parents=True, exist_ok=True)
+        self.pixabay_cache_dir.mkdir(parents=True, exist_ok=True)
 
     def resolve_whisper_runtime(self) -> WhisperRuntimeConfig:
         return resolve_whisper_runtime(

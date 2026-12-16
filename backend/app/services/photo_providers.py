@@ -13,6 +13,7 @@ import httpx
 
 from app.config import FOXET_USER_AGENT
 from app.models.timeline import MediaClip, MediaProvider, SourceAttribution, VideoFormat
+from app.services.http_client import create_ipv4_async_client, format_exception_message
 from app.services.licensing import normalize_commercial_license
 
 OPENVERSE_API_URL = "https://api.openverse.org/v1/images/"
@@ -25,6 +26,11 @@ EUROPEANA_API_URL = "https://api.europeana.eu/record/v2/search.json"
 
 FOXET_HTTP_USER_AGENT = FOXET_USER_AGENT
 RASTER_MIME_TYPES: frozenset[str] = frozenset({"image/jpeg", "image/jpg", "image/png", "image/webp"})
+
+
+def create_photo_http_client(timeout: float = 20.0) -> httpx.AsyncClient:
+    """Create the default IPv4-bound httpx.AsyncClient used for photo & Wikimedia archive requests."""
+    return create_ipv4_async_client(timeout=timeout)
 _RASTER_EXT_RE = re.compile(r"\.(?:jpe?g|png|webp)(?:$|\?)", re.IGNORECASE)
 _BAD_ASSET_URL_RE = re.compile(r"\.(?:svg|pdf|tiff?|gif)(?:$|\?)", re.IGNORECASE)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
@@ -247,7 +253,7 @@ async def _get_json_with_retry(
                     follow_redirects=True,
                 )
             except httpx.HTTPError as exc:
-                safe_msg = _redact_secrets(str(exc), secrets)
+                safe_msg = _redact_secrets(format_exception_message(exc), secrets)
                 if is_dns_or_connect_error(exc):
                     if circuit_breaker is not None:
                         circuit_breaker.record_connection_failure(

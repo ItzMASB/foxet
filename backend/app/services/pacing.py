@@ -37,6 +37,62 @@ _ABBREVIATIONS: frozenset[str] = frozenset(
     }
 )
 
+_INTRO_LEAD_WORDS: frozenset[str] = frozenset(
+    {
+        "in", "on", "at", "for", "by", "from", "since", "after", "before", "during",
+        "until", "over", "within", "back", "then", "now", "soon", "later",
+        "meanwhile", "however", "suddenly", "finally", "eventually", "today",
+        "once", "still", "yet", "just", "even", "here", "there", "as", "when",
+        "while", "though", "although", "despite",
+    }
+)
+
+_TIME_UNIT_WORDS: frozenset[str] = frozenset(
+    {"year", "years", "decade", "decades", "century", "centuries", "month", "months", "day", "days"}
+)
+
+_PROTECTED_COMPOUND_PHRASES: frozenset[str] = frozenset(
+    {
+        "electric grid",
+        "power grid",
+        "power lines",
+        "power line",
+        "power plant",
+        "power station",
+        "deep space",
+        "outer space",
+        "pale blue dot",
+        "alternating current",
+        "direct current",
+        "solar system",
+        "night sky",
+        "niagara falls",
+        "carl sagan",
+        "nikola tesla",
+        "thomas edison",
+        "george westinghouse",
+        "voyager 1",
+        "voyager 2",
+        "apollo 11",
+        "milky way",
+        "black hole",
+        "light bulb",
+        "light bulbs",
+        "human history",
+        "world war",
+        "eiffel tower",
+        "golden gate",
+        "statue of liberty",
+        "moon landing",
+        "space station",
+        "launch pad",
+        "magnetic field",
+        "electric light",
+        "street lights",
+        "high voltage",
+    }
+)
+
 # Words that should never end a scene mid-phrase without punctuation or a noticeable pause,
 # preventing modifiers like "tiny" / "giant" or articles from splitting away from their nouns.
 _NON_BREAKING_TRAILING_WORDS: frozenset[str] = frozenset(
@@ -55,7 +111,7 @@ _NON_BREAKING_TRAILING_WORDS: frozenset[str] = frozenset(
         "since", "until", "is", "are", "was", "were", "has", "have", "had", "will",
         "would", "can", "could", "may", "might", "must", "shall", "should", "be",
         "been", "being",
-        # Pre-nominal descriptive adjectives common in narration
+        # Pre-nominal descriptive adjectives & domain modifiers
         "tiny", "giant", "huge", "massive", "small", "large", "enormous", "vast",
         "ancient", "modern", "early", "first", "last", "second", "third", "new",
         "old", "young", "deep", "high", "low", "long", "short", "dark", "bright",
@@ -66,6 +122,7 @@ _NON_BREAKING_TRAILING_WORDS: frozenset[str] = frozenset(
         "spinning", "floating", "hidden", "secret", "unknown", "powerful",
         "fragile", "microscopic", "infinite", "countless", "rapid", "slow", "fast",
         "sudden", "great", "little", "big", "strange", "rare", "wild", "pure",
+        "electric", "electrical", "alternating", "solar", "pale", "night", "power",
     }
 )
 
@@ -141,6 +198,51 @@ def _midpoint(word: TimedWord, next_word: TimedWord) -> float:
     return round(word.end_sec, 3)
 
 
+def _cuts_inside_compound_phrase(sent_words: list[TimedWord], cut_idx: int) -> bool:
+    if cut_idx < 0 or cut_idx >= len(sent_words) - 1:
+        return False
+    raw_left = sent_words[cut_idx].word.strip().rstrip("\"'”’)]")
+    if raw_left.endswith(CLAUSE_PUNCT) or raw_left.endswith(SENTENCE_END_PUNCT):
+        return False
+
+    clean = [_clean_word_token(w.word) for w in sent_words]
+    if f"{clean[cut_idx]} {clean[cut_idx + 1]}" in _PROTECTED_COMPOUND_PHRASES:
+        return True
+    if cut_idx >= 1 and cut_idx + 1 < len(clean):
+        if f"{clean[cut_idx - 1]} {clean[cut_idx]} {clean[cut_idx + 1]}" in _PROTECTED_COMPOUND_PHRASES:
+            return True
+    if cut_idx + 2 < len(clean):
+        if f"{clean[cut_idx]} {clean[cut_idx + 1]} {clean[cut_idx + 2]}" in _PROTECTED_COMPOUND_PHRASES:
+            return True
+
+    # Protect consecutive capitalized proper nouns (e.g. "Niagara Falls", "Nikola Tesla").
+    w_left_clean = sent_words[cut_idx].word.strip().lstrip("\"'“‘([")
+    w_right_clean = sent_words[cut_idx + 1].word.strip().lstrip("\"'“‘([")
+    if (
+        cut_idx > 0
+        and w_left_clean[:1].isupper()
+        and w_right_clean[:1].isupper()
+        and clean[cut_idx]
+        and clean[cut_idx + 1]
+    ):
+        return True
+    return False
+
+
+def _is_tiny_intro_fragment(words_slice: list[TimedWord], dur_sec: float) -> bool:
+    if not words_slice:
+        return True
+    if dur_sec < 1.3 or len(words_slice) <= 2:
+        return True
+    if len(words_slice) <= 3:
+        clean = [_clean_word_token(w.word) for w in words_slice]
+        if clean[0] in _INTRO_LEAD_WORDS:
+            return True
+        if any((tok.isdigit() and len(tok) == 4) or tok in _TIME_UNIT_WORDS for tok in clean):
+            return True
+    return False
+
+
 def _split_into_sentences(
     words: list[TimedWord],
     total_duration: float,
@@ -175,8 +277,10 @@ def _score_internal_split(
     seg_end: float,
     ideal_dur: float,
     min_piece_dur: float,
+    *,
+    is_sentence_start: bool = False,
 ) -> float:
-    """Lower cost = cleaner internal clause split without leaving dangling modifiers or tiny fragments."""
+    """Lower cost = cleaner internal clause split without leaving tiny intro fragments or split compounds."""
     word = sent_words[idx]
     next_word = sent_words[idx + 1]
     boundary = _midpoint(word, next_word)
@@ -184,6 +288,10 @@ def _score_internal_split(
     right_dur = seg_end - boundary
 
     if left_dur < min_piece_dur or right_dur < min_piece_dur:
+        return float("inf")
+    if _cuts_inside_compound_phrase(sent_words, idx):
+        return float("inf")
+    if is_sentence_start and _is_tiny_intro_fragment(sent_words[: idx + 1], left_dur):
         return float("inf")
 
     stripped = word.word.strip().rstrip("\"'”’)]")
@@ -265,6 +373,7 @@ def _split_sentence_words(
                 sent_end,
                 ideal_dur,
                 min_piece_dur,
+                is_sentence_start=(cursor_idx == 0),
             )
             if cost < best_cost:
                 best_cost = cost
@@ -280,6 +389,13 @@ def _split_sentence_words(
         pieces.append((seg_start, boundary, rem_words[: best_local_idx + 1]))
         cursor_idx += best_local_idx + 1
         seg_start = boundary
+
+    # Safeguard: ensure any leading tiny intro clause merges cleanly into the following clause of the same sentence.
+    if len(pieces) >= 2:
+        first_s, first_e, first_w = pieces[0]
+        second_s, second_e, second_w = pieces[1]
+        if _is_tiny_intro_fragment(first_w, first_e - first_s) and (second_e - first_s) <= profile.max_sec + 1.5:
+            pieces[0:2] = [(first_s, second_e, first_w + second_w)]
 
     is_whole = len(pieces) == 1
     return [
@@ -316,7 +432,7 @@ def pace_words_into_scenes(
     # Step 1: Segment strictly by sentence boundaries (., !, ?).
     sentence_spans = _split_into_sentences(words, total_duration)
 
-    # Step 2: Internally split any long sentences along clause boundaries without crossing sentence ends.
+    # Step 2: Internally split any long sentences along clause boundaries without crossing sentence ends or compounds.
     units: list[_SentenceUnit] = []
     for sent_start, sent_end, sent_words in sentence_spans:
         profile, _ = _profile_for_scene_start(sent_start, settings, pacing_sections)

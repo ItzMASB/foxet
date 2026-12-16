@@ -52,6 +52,7 @@ GENERIC_VAGUE_WORDS: frozenset[str] = frozenset(
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9]+(?:'[a-zA-Z0-9]+)?")
 
 _KNOWN_REAL_PHOTO_ENTITIES: tuple[str, ...] = (
+    "albert einstein",
     "apollo 11",
     "apollo",
     "berlin wall",
@@ -59,22 +60,29 @@ _KNOWN_REAL_PHOTO_ENTITIES: tuple[str, ...] = (
     "carl sagan",
     "colosseum",
     "eiffel tower",
+    "galileo",
+    "george westinghouse",
     "gettysburg",
     "golden gate",
     "great wall",
     "hubble",
+    "isaac newton",
     "james webb",
     "kennedy space center",
     "louvre",
     "machu picchu",
+    "marie curie",
     "mars rover",
     "moon landing",
     "mount everest",
     "nasa",
+    "niagara falls",
+    "nikola tesla",
     "pale blue dot",
     "pyramids of giza",
     "statue of liberty",
     "taj mahal",
+    "thomas edison",
     "titanic",
     "voyager 1",
     "voyager 2",
@@ -88,6 +96,22 @@ _PROPER_PHRASE_RE = re.compile(
     r"\b([A-Z][a-zA-Z0-9']+(?:\s+(?:of|the|and|de|la|van|von)\s+[A-Z][a-zA-Z0-9']+|\s+[A-Z0-9][a-zA-Z0-9']+)+)\b"
 )
 _HISTORICAL_YEAR_RE = re.compile(r"\b(?:1[4-9]\d{2}|20[0-2]\d)\b")
+_NOISY_ENTITY_SUFFIX_RE = re.compile(
+    r"(?:\s+\b(?:museum|museums|building|buildings|portrait|portraits|photo|photos|"
+    r"photograph|photographs|picture|pictures|image|images|office|lightbulb|lightbulbs|"
+    r"studio|studios|laboratory|laboratories|archive|archives|vintage)\b)+$",
+    re.IGNORECASE,
+)
+
+
+def _clean_entity_focus(entity: Optional[str]) -> Optional[str]:
+    if not entity or not entity.strip():
+        return None
+    collapsed = " ".join(entity.strip().split())
+    stripped = _NOISY_ENTITY_SUFFIX_RE.sub("", collapsed).strip()
+    if stripped and len(stripped.split()) >= 2:
+        return stripped
+    return collapsed
 
 
 def detect_real_photo_entity(spoken_line: str) -> tuple[bool, Optional[str]]:
@@ -100,7 +124,7 @@ def detect_real_photo_entity(spoken_line: str) -> tuple[bool, Optional[str]]:
     for phrase in _KNOWN_REAL_PHOTO_ENTITIES:
         if re.search(rf"\b{re.escape(phrase)}\b", lowered):
             match = re.search(rf"\b{re.escape(phrase)}\b", text, flags=re.IGNORECASE)
-            return True, (match.group(0) if match else phrase.title())
+            return True, _clean_entity_focus(match.group(0) if match else phrase.title())
 
     for match in _PROPER_PHRASE_RE.finditer(text):
         candidate = " ".join(match.group(1).split())
@@ -108,12 +132,12 @@ def detect_real_photo_entity(spoken_line: str) -> tuple[bool, Optional[str]]:
         while parts and parts[0].lower() in STOPWORDS:
             parts.pop(0)
         if len(parts) >= 2:
-            return True, " ".join(parts)
+            return True, _clean_entity_focus(" ".join(parts))
 
     if _HISTORICAL_YEAR_RE.search(text):
         tokens = _tokenize(text)
         if tokens:
-            return True, " ".join(tokens[:3])
+            return True, _clean_entity_focus(" ".join(tokens[:3]))
 
     return False, None
 
@@ -327,11 +351,17 @@ def _build_story_prompt(
         "- Return top-level story_theme (2 to 4 words) plus one scenes entry per scene_id.\n"
         "- visual_query MUST be a concrete 2 to 4 word phrase anchored in story_theme and the spoken line "
         "(e.g. 'Saturn rings deep space', 'Mars rover dusty crater').\n"
+        "- NEVER interpret idioms, transitions, or figurative lines literally without story_theme context "
+        "(e.g., in a space documentary, 'to turn the camera around' -> 'spacecraft camera space', NOT an office desk or laptop; "
+        "'In a single beam of sunlight' -> 'sunbeam dark space', NOT a green forest; "
+        "'For decades' / 'back home' -> anchor to the subject/setting of story_theme, NEVER generic clocks or living rooms).\n"
         "- NEVER emit isolated ambiguous single words like 'giant', 'back', 'home', or 'tiny'.\n"
         "- fallback_query MUST be a broader 2 to 3 word thematic backup phrase grounded in story_theme.\n"
         "- visual_keywords must contain 2 to 4 concrete search words.\n"
         "- Classify EVERY scene with preferred_media_type ('video' or 'real_photo'), targeting ~70-80% 'video' and ~20-30% 'real_photo':\n"
-        "  * Choose 'real_photo' (with prefers_real_photo=true and entity_focus set to the canonical subject) ONLY for specific named people, iconic historical objects/photographs, or unique documentary subjects (e.g., Voyager 1, Carl Sagan, Pale Blue Dot, Apollo 11, real satellite maps).\n"
+        "  * Choose 'real_photo' (with prefers_real_photo=true and entity_focus set to the canonical subject) ONLY for specific named people, iconic historical objects/photographs, or unique documentary subjects (e.g., Voyager 1, Carl Sagan, Nikola Tesla, Thomas Edison, Pale Blue Dot, Apollo 11, real satellite maps).\n"
+        "  * For 'real_photo' named entities (people and iconic spacecraft), keep BOTH entity_focus and visual_query clean and entity-first "
+        "(e.g., 'Carl Sagan', 'Nikola Tesla', 'Thomas Edison', 'Voyager 1 spacecraft')—do NOT append extra words like 'portrait studio', 'museum building', 'laboratory vintage', or 'archive' that cause search engines to return buildings or unrelated stock.\n"
         "  * Choose 'video' (with prefers_real_photo=false) for action, movement, atmosphere, and general concepts (e.g., rocket launching, bustling city traffic, starry night sky, swirling planet, computer screens).\n\n"
         f"Full transcript:\n{full_transcript}\n\n"
         f"Scenes JSON:\n{json.dumps(scene_payload, ensure_ascii=False)}"
@@ -429,7 +459,7 @@ class StoryService:
                 if not clean_keywords:
                     clean_keywords = fallback_plan.visual_keywords
 
-                clean_query = _normalize_2_to_4_word_query(
+                raw_clean_query = _normalize_2_to_4_word_query(
                     " ".join(item.visual_query.strip().split()),
                     theme_tokens=theme_tokens,
                     backup_tokens=_tokenize(" ".join(clean_keywords)) or theme_tokens,
@@ -449,10 +479,20 @@ class StoryService:
                     prefers_photo = fallback_plan.prefers_real_photo
                 resolved_media_type: PreferredMediaType = "real_photo" if prefers_photo else "video"
 
-                entity_focus = (
+                raw_entity_focus = (
                     " ".join(item.entity_focus.strip().split())
                     if item.entity_focus and item.entity_focus.strip()
                     else (fallback_plan.entity_focus if prefers_photo else None)
+                )
+                entity_focus = (
+                    _clean_entity_focus(raw_entity_focus) or raw_entity_focus
+                    if prefers_photo and raw_entity_focus
+                    else raw_entity_focus
+                )
+                clean_query = (
+                    _clean_entity_focus(raw_clean_query) or raw_clean_query
+                    if prefers_photo
+                    else raw_clean_query
                 )
                 resolved[scene.id] = SceneVisualPlan(
                     scene_id=scene.id,

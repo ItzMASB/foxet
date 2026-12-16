@@ -7,6 +7,7 @@ import {
   Image as ImageIcon,
   KeyRound,
   Loader2,
+  Plus,
   ShieldCheck,
   Sliders,
   Sparkles,
@@ -14,15 +15,19 @@ import {
   XCircle,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { testAiSlot, updateSettings } from "../api/client";
+import { testAiSlot, testPixabaySlot, updateSettings } from "../api/client";
 import type {
   AIProviderSlotUpdate,
   PacingSections,
+  PixabayKeySlotUpdate,
   PublicAIProviderSlot,
+  PublicPixabayKeySlot,
   SettingsResponse,
   SettingsUpdateRequest,
   TestAIProviderRequest,
   TestAIProviderResponse,
+  TestPixabaySlotRequest,
+  TestPixabaySlotResponse,
   VisualScoringMode,
 } from "../types/contract";
 
@@ -33,7 +38,6 @@ interface SettingsScreenProps {
 
 interface StockKeyState {
   coverr: string;
-  pixabay: string;
   smithsonian: string;
   europeana: string;
 }
@@ -161,7 +165,6 @@ export function SettingsScreen({
 }: SettingsScreenProps) {
   const [stockDrafts, setStockDrafts] = useState<StockKeyState>({
     coverr: "",
-    pixabay: "",
     smithsonian: "",
     europeana: "",
   });
@@ -169,6 +172,48 @@ export function SettingsScreen({
     useState<StockFieldKey | null>(null);
   const [stockNotice, setStockNotice] = useState<string | null>(null);
   const [stockError, setStockError] = useState<string | null>(null);
+
+  const serverPixabaySlots = useMemo<PublicPixabayKeySlot[]>(() => {
+    if (settings?.pixabay_key_slots && settings.pixabay_key_slots.length > 0) {
+      return [...settings.pixabay_key_slots].sort(
+        (a, b) => a.priority - b.priority,
+      );
+    }
+    return [
+      {
+        id: "pixabay_1",
+        name: "Pixabay #1",
+        enabled: true,
+        priority: 1,
+        configured: Boolean(settings?.keys.pixabay.configured),
+        masked_key: settings?.keys.pixabay.masked ?? null,
+      },
+    ];
+  }, [settings?.pixabay_key_slots, settings?.keys.pixabay]);
+
+  const [extraPixabaySlots, setExtraPixabaySlots] = useState<
+    PublicPixabayKeySlot[]
+  >([]);
+  const [pixabayDrafts, setPixabayDrafts] = useState<Record<string, string>>(
+    {},
+  );
+  const [savingPixabaySlotId, setSavingPixabaySlotId] = useState<string | null>(
+    null,
+  );
+  const [testingPixabaySlotId, setTestingPixabaySlotId] = useState<
+    string | null
+  >(null);
+  const [pixabayTestResults, setPixabayTestResults] = useState<
+    Record<string, TestPixabaySlotResponse | { error: string }>
+  >({});
+
+  const pixabaySlots = useMemo<PublicPixabayKeySlot[]>(() => {
+    const existingIds = new Set(serverPixabaySlots.map((slot) => slot.id));
+    return [
+      ...serverPixabaySlots,
+      ...extraPixabaySlots.filter((slot) => !existingIds.has(slot.id)),
+    ].sort((a, b) => a.priority - b.priority);
+  }, [serverPixabaySlots, extraPixabaySlots]);
 
   const serverSlots = useMemo(
     () =>
@@ -229,6 +274,10 @@ export function SettingsScreen({
       setBetterUntilMin(String(settings.pacing_sections.better_until_min));
       setGoodUntilMin(String(settings.pacing_sections.good_until_min));
     }
+    if (settings.pixabay_key_slots) {
+      const savedIds = new Set(settings.pixabay_key_slots.map((s) => s.id));
+      setExtraPixabaySlots((prev) => prev.filter((s) => !savedIds.has(s.id)));
+    }
     setSlotDrafts((prev) => {
       const next: Record<string, SlotDraft> = {};
       for (const slot of settings.ai_providers ?? FALLBACK_AI_SLOTS) {
@@ -270,6 +319,234 @@ export function SettingsScreen({
     }));
   };
 
+  const handleAddPixabaySlot = () => {
+    setStockError(null);
+    setStockNotice(null);
+    const usedNums = pixabaySlots.map((slot) => {
+      const match = /^pixabay_(\d+)$/.exec(slot.id);
+      return match ? Number(match[1]) : 1;
+    });
+    const nextNum = Math.max(1, ...usedNums) + 1;
+    const nextPriority =
+      Math.max(0, ...pixabaySlots.map((slot) => slot.priority)) + 1;
+    setExtraPixabaySlots((prev) => [
+      ...prev,
+      {
+        id: `pixabay_${nextNum}`,
+        name: `Pixabay #${nextNum}`,
+        enabled: true,
+        priority: nextPriority,
+        configured: false,
+        masked_key: null,
+      },
+    ]);
+  };
+
+  const handleTestPixabaySlot = async (slot: PublicPixabayKeySlot) => {
+    const typed = (pixabayDrafts[slot.id] ?? "").trim();
+    const payload: TestPixabaySlotRequest | undefined = typed
+      ? { api_key: typed }
+      : undefined;
+
+    setTestingPixabaySlotId(slot.id);
+    setStockError(null);
+    try {
+      const result = await testPixabaySlot(slot.id, payload);
+      setPixabayTestResults((prev) => ({ ...prev, [slot.id]: result }));
+    } catch (err) {
+      setPixabayTestResults((prev) => ({
+        ...prev,
+        [slot.id]: {
+          error:
+            err instanceof Error
+              ? err.message
+              : "Pixabay connectivity check failed",
+        },
+      }));
+    } finally {
+      setTestingPixabaySlotId(null);
+    }
+  };
+
+  const handleSavePixabaySlot = async (slot: PublicPixabayKeySlot) => {
+    const typed = (pixabayDrafts[slot.id] ?? "").trim();
+    const isUnsavedExtra = extraPixabaySlots.some((s) => s.id === slot.id);
+    if (!typed && !slot.configured) {
+      setStockError(
+        `Enter an API key for ${slot.name} before saving, or remove the empty slot.`,
+      );
+      return;
+    }
+
+    const patch: PixabayKeySlotUpdate = {
+      id: slot.id,
+      name: slot.name,
+      enabled: slot.enabled,
+      priority: slot.priority,
+    };
+    if (typed) {
+      patch.api_key = typed;
+    }
+
+    setSavingPixabaySlotId(slot.id);
+    setStockError(null);
+    setStockNotice(null);
+    try {
+      const updated = await updateSettings({ pixabay_key_slots: [patch] });
+      if (isUnsavedExtra) {
+        setExtraPixabaySlots((prev) => prev.filter((s) => s.id !== slot.id));
+      }
+      setPixabayDrafts((prev) => ({ ...prev, [slot.id]: "" }));
+      setStockNotice(`${slot.name} API key saved.`);
+      onSettingsSaved(updated, `${slot.name} API key saved.`);
+    } catch (err) {
+      setStockError(
+        err instanceof Error ? err.message : `Failed to save ${slot.name}`,
+      );
+    } finally {
+      setSavingPixabaySlotId(null);
+    }
+  };
+
+  const handleClearPixabaySlot = async (slot: PublicPixabayKeySlot) => {
+    setSavingPixabaySlotId(slot.id);
+    setStockError(null);
+    setStockNotice(null);
+    try {
+      const updated = await updateSettings({
+        pixabay_key_slots: [{ id: slot.id, api_key: "" }],
+      });
+      setPixabayDrafts((prev) => ({ ...prev, [slot.id]: "" }));
+      setStockNotice(`Cleared API key for ${slot.name}.`);
+      onSettingsSaved(updated, `Cleared API key for ${slot.name}.`);
+    } catch (err) {
+      setStockError(
+        err instanceof Error ? err.message : `Failed to clear ${slot.name} key`,
+      );
+    } finally {
+      setSavingPixabaySlotId(null);
+    }
+  };
+
+  const handleTogglePixabaySlot = async (slot: PublicPixabayKeySlot) => {
+    const isUnsavedExtra = extraPixabaySlots.some((s) => s.id === slot.id);
+    if (isUnsavedExtra) {
+      setExtraPixabaySlots((prev) =>
+        prev.map((s) =>
+          s.id === slot.id ? { ...s, enabled: !s.enabled } : s,
+        ),
+      );
+      return;
+    }
+
+    setSavingPixabaySlotId(slot.id);
+    setStockError(null);
+    setStockNotice(null);
+    try {
+      const updated = await updateSettings({
+        pixabay_key_slots: [{ id: slot.id, enabled: !slot.enabled }],
+      });
+      onSettingsSaved(
+        updated,
+        `${slot.name} ${!slot.enabled ? "enabled" : "disabled"}.`,
+      );
+    } catch (err) {
+      setStockError(
+        err instanceof Error ? err.message : `Failed to update ${slot.name}`,
+      );
+    } finally {
+      setSavingPixabaySlotId(null);
+    }
+  };
+
+  const handleMovePixabaySlot = async (index: number, direction: -1 | 1) => {
+    const targetIndex = index + direction;
+    if (targetIndex < 0 || targetIndex >= pixabaySlots.length) {
+      return;
+    }
+    const reordered = [...pixabaySlots];
+    const [moved] = reordered.splice(index, 1);
+    reordered.splice(targetIndex, 0, moved);
+
+    const extraIds = new Set(extraPixabaySlots.map((s) => s.id));
+    if (extraIds.size > 0) {
+      setExtraPixabaySlots(
+        reordered
+          .map((slot, idx) => ({ ...slot, priority: idx + 1 }))
+          .filter((slot) => extraIds.has(slot.id)),
+      );
+    }
+
+    const persistedUpdates: PixabayKeySlotUpdate[] = reordered
+      .map((slot, idx) => ({ id: slot.id, priority: idx + 1 }))
+      .filter((patch) => !extraIds.has(patch.id));
+
+    if (persistedUpdates.length === 0) {
+      return;
+    }
+
+    setSavingPixabaySlotId(moved.id);
+    setStockError(null);
+    setStockNotice(null);
+    try {
+      const updated = await updateSettings({
+        pixabay_key_slots: persistedUpdates,
+      });
+      onSettingsSaved(updated, `Updated priority order for ${moved.name}.`);
+    } catch (err) {
+      setStockError(
+        err instanceof Error ? err.message : "Failed to reorder Pixabay keys",
+      );
+    } finally {
+      setSavingPixabaySlotId(null);
+    }
+  };
+
+  const handleRemovePixabaySlot = async (slot: PublicPixabayKeySlot) => {
+    const isUnsavedExtra = extraPixabaySlots.some((s) => s.id === slot.id);
+    if (isUnsavedExtra) {
+      setExtraPixabaySlots((prev) => prev.filter((s) => s.id !== slot.id));
+      setPixabayDrafts((prev) => {
+        const next = { ...prev };
+        delete next[slot.id];
+        return next;
+      });
+      setPixabayTestResults((prev) => {
+        const next = { ...prev };
+        delete next[slot.id];
+        return next;
+      });
+      return;
+    }
+
+    setSavingPixabaySlotId(slot.id);
+    setStockError(null);
+    setStockNotice(null);
+    try {
+      const updated = await updateSettings({
+        pixabay_key_slots: [{ id: slot.id, delete: true }],
+      });
+      setPixabayDrafts((prev) => {
+        const next = { ...prev };
+        delete next[slot.id];
+        return next;
+      });
+      setPixabayTestResults((prev) => {
+        const next = { ...prev };
+        delete next[slot.id];
+        return next;
+      });
+      setStockNotice(`Removed ${slot.name}.`);
+      onSettingsSaved(updated, `Removed ${slot.name}.`);
+    } catch (err) {
+      setStockError(
+        err instanceof Error ? err.message : `Failed to remove ${slot.name}`,
+      );
+    } finally {
+      setSavingPixabaySlotId(null);
+    }
+  };
+
   const handleSaveStockKey = async (field: StockFieldKey, label: string) => {
     const raw = stockDrafts[field].trim();
     if (!raw) {
@@ -281,7 +558,6 @@ export function SettingsScreen({
     setStockNotice(null);
     try {
       const payload: SettingsUpdateRequest = {};
-      if (field === "pixabay") payload.pixabay_api_key = raw;
       if (field === "coverr") payload.coverr_api_key = raw;
       if (field === "smithsonian") payload.smithsonian_api_key = raw;
       if (field === "europeana") payload.europeana_api_key = raw;
@@ -304,7 +580,6 @@ export function SettingsScreen({
     setStockNotice(null);
     try {
       const payload: SettingsUpdateRequest = {};
-      if (field === "pixabay") payload.pixabay_api_key = "";
       if (field === "coverr") payload.coverr_api_key = "";
       if (field === "smithsonian") payload.smithsonian_api_key = "";
       if (field === "europeana") payload.europeana_api_key = "";
@@ -543,17 +818,6 @@ export function SettingsScreen({
     optionalTag?: boolean;
   }> = [
     {
-      field: "pixabay",
-      label: "Pixabay API Key",
-      placeholder: "Enter Pixabay API key",
-      configured: Boolean(settings?.keys.pixabay.configured),
-      masked: settings?.keys.pixabay.masked ?? null,
-      description:
-        "Powers HD commercial-safe stock video and fallback photo discovery.",
-      linkUrl: "https://pixabay.com/api/docs/",
-      linkLabel: "Get a Pixabay key",
-    },
-    {
       field: "coverr",
       label: "Coverr API Key",
       placeholder: "Enter Coverr API key",
@@ -633,6 +897,221 @@ export function SettingsScreen({
               {stockError}
             </div>
           )}
+
+          {/* Multi-Account Pixabay Failover Slots */}
+          <div className="space-y-3 rounded-2xl border border-slate-200/80 bg-white/55 p-4 dark:border-white/10 dark:bg-slate-900/35">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                  Pixabay API Keys (Multi-Account Failover)
+                </h3>
+                <p className="mt-0.5 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+                  Evaluated in priority order with automatic 429 rate-limit failover and a 24-hour local response cache.{" "}
+                  <a
+                    href="https://pixabay.com/api/docs/"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-0.5 font-medium text-amber-700 hover:underline dark:text-amber-300"
+                  >
+                    <span>Get a Pixabay key</span>
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleAddPixabaySlot}
+                className="glass-btn inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>Add Pixabay Key</span>
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              {pixabaySlots.map((slot, index) => {
+                const draft = pixabayDrafts[slot.id] ?? "";
+                const isSaving = savingPixabaySlotId === slot.id;
+                const isTesting = testingPixabaySlotId === slot.id;
+                const testResult = pixabayTestResults[slot.id];
+                const isUnsavedExtra = extraPixabaySlots.some(
+                  (extra) => extra.id === slot.id,
+                );
+                const canRemove = pixabaySlots.length > 1 || isUnsavedExtra;
+
+                return (
+                  <div
+                    key={slot.id}
+                    data-testid={`pixabay-slot-${slot.id}`}
+                    className={`rounded-2xl border p-3.5 transition ${
+                      slot.enabled
+                        ? "border-slate-200/90 bg-white/75 dark:border-white/15 dark:bg-slate-900/55"
+                        : "border-slate-200/50 bg-white/35 opacity-80 dark:border-white/5 dark:bg-slate-900/25"
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-bold text-amber-800 dark:bg-amber-400/15 dark:text-amber-300">
+                          Priority {index + 1}
+                        </span>
+                        <span className="text-sm font-semibold text-slate-900 dark:text-white">
+                          {slot.name}
+                        </span>
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                            slot.configured
+                              ? "bg-emerald-500/15 text-emerald-700 dark:bg-emerald-400/15 dark:text-emerald-300"
+                              : "bg-slate-200/80 text-slate-600 dark:bg-white/10 dark:text-slate-300"
+                          }`}
+                        >
+                          {slot.configured ? "Key saved" : "Not set"}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          aria-label={`Move ${slot.name} up`}
+                          disabled={index === 0 || Boolean(savingPixabaySlotId)}
+                          onClick={() => void handleMovePixabaySlot(index, -1)}
+                          className="glass-btn inline-flex h-7 w-7 items-center justify-center p-0 disabled:opacity-40"
+                        >
+                          <ArrowUp className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`Move ${slot.name} down`}
+                          disabled={
+                            index === pixabaySlots.length - 1 ||
+                            Boolean(savingPixabaySlotId)
+                          }
+                          onClick={() => void handleMovePixabaySlot(index, 1)}
+                          className="glass-btn inline-flex h-7 w-7 items-center justify-center p-0 disabled:opacity-40"
+                        >
+                          <ArrowDown className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={slot.enabled}
+                          aria-label={`Toggle ${slot.name}`}
+                          disabled={Boolean(savingPixabaySlotId)}
+                          onClick={() => void handleTogglePixabaySlot(slot)}
+                          className={`ml-1 rounded-full px-2.5 py-1 text-[11px] font-semibold transition ${
+                            slot.enabled
+                              ? "bg-emerald-600 text-white"
+                              : "bg-slate-300/80 text-slate-700 dark:bg-white/10 dark:text-slate-300"
+                          }`}
+                        >
+                          {slot.enabled ? "On" : "Off"}
+                        </button>
+                        {canRemove && (
+                          <button
+                            type="button"
+                            aria-label={`Remove ${slot.name}`}
+                            disabled={Boolean(savingPixabaySlotId)}
+                            onClick={() => void handleRemovePixabaySlot(slot)}
+                            className="glass-btn inline-flex h-7 w-7 items-center justify-center p-0 text-rose-600 hover:bg-rose-500/15 disabled:opacity-40 dark:text-rose-300"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {slot.configured && slot.masked_key && (
+                      <p className="mt-1.5 font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                        Saved key: {slot.masked_key}
+                      </p>
+                    )}
+
+                    <div className="mt-2.5">
+                      <label
+                        htmlFor={`pixabay-key-${slot.id}`}
+                        className="block text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400"
+                      >
+                        {slot.name} API Key
+                      </label>
+                      <div className="mt-1 flex flex-wrap items-center gap-2">
+                        <input
+                          id={`pixabay-key-${slot.id}`}
+                          type="password"
+                          value={draft}
+                          onChange={(event) =>
+                            setPixabayDrafts((prev) => ({
+                              ...prev,
+                              [slot.id]: event.target.value,
+                            }))
+                          }
+                          placeholder={
+                            slot.configured
+                              ? "Enter new key to replace"
+                              : `Enter ${slot.name} key`
+                          }
+                          className="glass-input min-w-0 flex-1 px-3 py-1.5 text-xs"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void handleTestPixabaySlot(slot)}
+                          disabled={isTesting}
+                          aria-label={`Test ${slot.name}`}
+                          className="glass-btn inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold"
+                        >
+                          {isTesting ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <KeyRound className="h-3 w-3" />
+                          )}
+                          <span>Test</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleSavePixabaySlot(slot)}
+                          disabled={isSaving}
+                          aria-label={`Save ${slot.name}`}
+                          className="primary-gradient-btn px-3 py-1.5 text-xs font-semibold disabled:opacity-60"
+                        >
+                          {isSaving ? "Saving..." : "Save"}
+                        </button>
+                        {slot.configured && (
+                          <button
+                            type="button"
+                            onClick={() => void handleClearPixabaySlot(slot)}
+                            disabled={isSaving}
+                            aria-label={`Clear ${slot.name} key`}
+                            className="glass-btn px-2.5 py-1.5 text-xs font-semibold text-rose-600 dark:text-rose-300"
+                          >
+                            Clear
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {testResult && (
+                      <div className="mt-2 text-xs">
+                        {"error" in testResult ? (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/15 px-2.5 py-0.5 font-medium text-rose-700 dark:text-rose-300">
+                            <XCircle className="h-3 w-3" />
+                            {testResult.error}
+                          </span>
+                        ) : testResult.ok ? (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2.5 py-0.5 font-medium text-emerald-700 dark:text-emerald-300">
+                            <CheckCircle2 className="h-3 w-3" />
+                            OK · {testResult.latency_ms}ms · {testResult.message}
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/15 px-2.5 py-0.5 font-medium text-rose-700 dark:text-rose-300">
+                            <XCircle className="h-3 w-3" />
+                            {testResult.message}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
 
           <div className="space-y-4">
             {stockItems.map((item) => {

@@ -80,6 +80,7 @@ def create_app(
     resolved_story = story_service or StoryService(resolved_config, llm_router=resolved_router)
     resolved_media = media_search_service or MediaSearchService(
         default_visual_scoring_mode=resolved_config.visual_scoring_mode,  # type: ignore[arg-type]
+        cache_dir=resolved_config.pixabay_cache_dir,
     )
     resolved_export_manager = export_manager or ExportManager(
         config=resolved_config,

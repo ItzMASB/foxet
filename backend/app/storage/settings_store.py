@@ -17,13 +17,16 @@ from app.config import (
 from app.models.settings import (
     ApiKeyStatus,
     PublicAIProviderSlot,
+    PublicPixabayKeySlot,
     SettingsKeysStatus,
     SettingsResponse,
     SettingsUpdateRequest,
     StoredAIProviderSlot,
+    StoredPixabayKeySlot,
     StoredSettings,
     default_ai_provider_slots,
     default_model_for_provider,
+    default_pixabay_key_slots,
     mask_api_key,
 )
 
@@ -63,8 +66,21 @@ def _ensure_all_default_slots(raw_slots: list[StoredAIProviderSlot]) -> list[Sto
     return merged
 
 
+def _ensure_pixabay_slots(raw_slots: list[StoredPixabayKeySlot]) -> list[StoredPixabayKeySlot]:
+    by_id: dict[str, StoredPixabayKeySlot] = {}
+    for slot in raw_slots:
+        by_id[slot.id] = slot
+    if not by_id:
+        return default_pixabay_key_slots()
+    slots = sorted(by_id.values(), key=lambda s: (s.priority, s.id))
+    return [
+        slot.model_copy(update={"priority": index})
+        for index, slot in enumerate(slots, start=1)
+    ]
+
+
 class SettingsStore:
-    """Thread-safe local storage for prioritized AI slots, media keys, and preferences."""
+    """Thread-safe local storage for prioritized AI slots, Pixabay key slots, media keys, and preferences."""
 
     def __init__(self, config: AppConfig) -> None:
         self._config = config
@@ -84,13 +100,15 @@ class SettingsStore:
             return StoredSettings()
 
         raw: dict[str, Any] = json.loads(self.config_file.read_text(encoding="utf-8"))
-        # Strip removed Pexels key from loaded raw dict while migrating legacy Gemini key/model.
+        # Strip removed Pexels key from loaded raw dict while migrating legacy Gemini/Pixabay keys.
         legacy_gemini_key = _normalize_optional_value(raw.pop("gemini_api_key", None))
         legacy_gemini_model = _normalize_optional_value(raw.pop("gemini_model", None))
+        legacy_pixabay_key = _normalize_optional_value(raw.get("pixabay_api_key"))
         raw.pop("pexels_api_key", None)
 
         settings = StoredSettings.model_validate(raw)
         slots = _ensure_all_default_slots(settings.ai_providers)
+        pix_slots = _ensure_pixabay_slots(settings.pixabay_key_slots)
 
         if legacy_gemini_key or legacy_gemini_model:
             for idx, slot in enumerate(slots):
@@ -106,7 +124,12 @@ class SettingsStore:
                     )
                     break
 
-        return settings.model_copy(update={"ai_providers": slots})
+        if legacy_pixabay_key and not any(s.api_key and s.api_key.strip() for s in pix_slots):
+            pix_slots[0] = pix_slots[0].model_copy(
+                update={"api_key": legacy_pixabay_key, "enabled": True}
+            )
+
+        return settings.model_copy(update={"ai_providers": slots, "pixabay_key_slots": pix_slots})
 
     def save(self, settings: StoredSettings) -> StoredSettings:
         """Persist settings atomically with owner-only POSIX file permissions."""
@@ -116,8 +139,12 @@ class SettingsStore:
     def _save_unlocked(self, settings: StoredSettings) -> StoredSettings:
         self._config.data_dir.mkdir(parents=True, exist_ok=True)
         normalized = settings.model_copy(
-            update={"ai_providers": _ensure_all_default_slots(settings.ai_providers)}
+            update={
+                "ai_providers": _ensure_all_default_slots(settings.ai_providers),
+                "pixabay_key_slots": _ensure_pixabay_slots(settings.pixabay_key_slots),
+            }
         )
+        normalized = StoredSettings.model_validate(normalized.model_dump())
         payload = json.dumps(normalized.model_dump(mode="json"), indent=2) + "\n"
         fd, tmp_name = tempfile.mkstemp(
             prefix="config.",
@@ -146,7 +173,6 @@ class SettingsStore:
 
             for field_name in (
                 "coverr_api_key",
-                "pixabay_api_key",
                 "smithsonian_api_key",
                 "europeana_api_key",
                 "visual_scoring_mode",
@@ -164,6 +190,79 @@ class SettingsStore:
 
             if "pacing_sections" in patch.model_fields_set and patch.pacing_sections is not None:
                 updated_data["pacing_sections"] = patch.pacing_sections.model_dump()
+
+            pix_slots_by_id = {
+                slot.id: slot.model_copy()
+                for slot in _ensure_pixabay_slots(current.pixabay_key_slots)
+            }
+            if "pixabay_key_slots" in patch.model_fields_set and patch.pixabay_key_slots is not None:
+                for pix_patch in patch.pixabay_key_slots:
+                    existing_pix = pix_slots_by_id.get(pix_patch.id)
+                    if pix_patch.delete:
+                        pix_slots_by_id.pop(pix_patch.id, None)
+                        continue
+                    if existing_pix is None:
+                        next_priority = (
+                            int(pix_patch.priority)
+                            if pix_patch.priority is not None
+                            else (max((s.priority for s in pix_slots_by_id.values()), default=0) + 1)
+                        )
+                        clean_name = _normalize_optional_value(pix_patch.name) or f"Pixabay #{next_priority}"
+                        pix_slots_by_id[pix_patch.id] = StoredPixabayKeySlot(
+                            id=pix_patch.id,
+                            name=clean_name,
+                            enabled=True if pix_patch.enabled is None else bool(pix_patch.enabled),
+                            priority=next_priority,
+                            api_key=_normalize_optional_value(pix_patch.api_key),
+                        )
+                        continue
+                    pix_updates: dict[str, Any] = {}
+                    if "name" in pix_patch.model_fields_set:
+                        clean_name = _normalize_optional_value(pix_patch.name)
+                        if clean_name:
+                            pix_updates["name"] = clean_name
+                    if "enabled" in pix_patch.model_fields_set and pix_patch.enabled is not None:
+                        pix_updates["enabled"] = bool(pix_patch.enabled)
+                    if "priority" in pix_patch.model_fields_set and pix_patch.priority is not None:
+                        pix_updates["priority"] = int(pix_patch.priority)
+                    if "api_key" in pix_patch.model_fields_set:
+                        pix_updates["api_key"] = _normalize_optional_value(pix_patch.api_key)
+                    pix_slots_by_id[pix_patch.id] = existing_pix.model_copy(update=pix_updates)
+
+            # Map legacy top-level pixabay_api_key onto pixabay_1 (or primary slot).
+            if "pixabay_api_key" in patch.model_fields_set:
+                normalized_pix_key = _normalize_optional_value(patch.pixabay_api_key)
+                if not pix_slots_by_id:
+                    pix_slots_by_id["pixabay_1"] = StoredPixabayKeySlot(
+                        id="pixabay_1",
+                        name="Pixabay #1",
+                        enabled=True,
+                        priority=1,
+                        api_key=normalized_pix_key,
+                    )
+                else:
+                    target_id = (
+                        "pixabay_1"
+                        if "pixabay_1" in pix_slots_by_id
+                        else min(
+                            pix_slots_by_id.values(),
+                            key=lambda s: (s.priority, s.id),
+                        ).id
+                    )
+                    pix_slots_by_id[target_id] = pix_slots_by_id[target_id].model_copy(
+                        update={"api_key": normalized_pix_key}
+                    )
+
+            ensured_pix = _ensure_pixabay_slots(list(pix_slots_by_id.values()))
+            updated_data["pixabay_key_slots"] = [s.model_dump() for s in ensured_pix]
+            first_pix_key = next(
+                (s.api_key for s in ensured_pix if s.enabled and s.api_key and s.api_key.strip()),
+                None,
+            ) or next(
+                (s.api_key for s in ensured_pix if s.api_key and s.api_key.strip()),
+                None,
+            )
+            updated_data["pixabay_api_key"] = first_pix_key
 
             slots_by_id = {
                 slot.id: slot.model_copy() for slot in _ensure_all_default_slots(current.ai_providers)
@@ -220,9 +319,31 @@ class SettingsStore:
     def to_public_response(self, stored: StoredSettings) -> SettingsResponse:
         """Convert stored settings into a strictly masked public response."""
         coverr_masked = mask_api_key(stored.coverr_api_key)
-        pixabay_masked = mask_api_key(stored.pixabay_api_key)
         smithsonian_masked = mask_api_key(stored.smithsonian_api_key)
         europeana_masked = mask_api_key(stored.europeana_api_key)
+
+        sorted_pixabay_slots = _ensure_pixabay_slots(stored.pixabay_key_slots)
+        public_pixabay_slots: list[PublicPixabayKeySlot] = []
+        primary_pix_key: Optional[str] = None
+        first_enabled_pix_key: Optional[str] = None
+        for p_slot in sorted_pixabay_slots:
+            masked_pix = mask_api_key(p_slot.api_key)
+            if p_slot.api_key and p_slot.api_key.strip():
+                if primary_pix_key is None:
+                    primary_pix_key = p_slot.api_key.strip()
+                if p_slot.enabled and first_enabled_pix_key is None:
+                    first_enabled_pix_key = p_slot.api_key.strip()
+            public_pixabay_slots.append(
+                PublicPixabayKeySlot(
+                    id=p_slot.id,
+                    name=p_slot.name,
+                    enabled=p_slot.enabled,
+                    priority=p_slot.priority,
+                    configured=masked_pix is not None,
+                    masked_key=masked_pix,
+                )
+            )
+        pixabay_masked = mask_api_key(first_enabled_pix_key or primary_pix_key or stored.pixabay_api_key)
 
         sorted_slots = sorted(
             _ensure_all_default_slots(stored.ai_providers),
@@ -290,6 +411,7 @@ class SettingsStore:
                 ),
                 gemini=ApiKeyStatus(configured=gemini_masked is not None, masked=gemini_masked),
             ),
+            pixabay_key_slots=public_pixabay_slots,
             ai_providers=public_slots,
             enable_real_photos=stored.enable_real_photos,
             ai_clip_verification=stored.ai_clip_verification,

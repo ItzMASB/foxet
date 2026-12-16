@@ -11,7 +11,10 @@ from app.models.settings import (
     SettingsUpdateRequest,
     TestAIProviderRequest,
     TestAIProviderResponse,
+    TestPixabaySlotRequest,
+    TestPixabaySlotResponse,
 )
+from app.services.pixabay_provider import test_pixabay_slot
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
@@ -44,3 +47,21 @@ async def test_ai_slot(
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=f"AI provider slot '{slot_id}' not found.") from exc
+
+
+@router.post("/test-pixabay/{slot_id}", response_model=TestPixabaySlotResponse)
+async def test_pixabay_key_slot(
+    slot_id: str,
+    request: Request,
+    payload: Optional[TestPixabaySlotRequest] = Body(default=None),
+) -> TestPixabaySlotResponse:
+    """Run a live connectivity/key check for one Pixabay API key slot without leaking keys."""
+    stored = request.app.state.settings_store.load()
+    try:
+        return await test_pixabay_slot(
+            slot_id,
+            settings=stored,
+            api_key_override=payload.api_key if payload else None,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"Pixabay slot '{slot_id}' not found.") from exc

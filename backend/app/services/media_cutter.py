@@ -22,6 +22,7 @@ from app.services.ffmpeg_probe import (
     build_subprocess_kwargs,
     encoder_quality_args,
 )
+from app.services.http_client import create_ipv4_async_client
 
 RESOLUTION_TABLE: dict[VideoFormat, dict[ResolutionPreset, tuple[int, int]]] = {
     "16:9": {
@@ -165,11 +166,7 @@ async def download_asset(
     if http_client is not None:
         await _stream_with(http_client)
     else:
-        async with httpx.AsyncClient(
-            timeout=30.0,
-            follow_redirects=True,
-            headers=headers,
-        ) as managed_client:
+        async with create_ipv4_async_client(timeout=30.0, headers=headers) as managed_client:
             await _stream_with(managed_client)
     return dest_path
 

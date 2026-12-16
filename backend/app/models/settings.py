@@ -189,6 +189,75 @@ class TestAIProviderResponse(BaseModel):
     message: str
 
 
+class StoredPixabayKeySlot(BaseModel):
+    """Persisted configuration for one prioritized Pixabay API key slot."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(..., min_length=1)
+    name: str = Field(..., min_length=1)
+    enabled: bool = True
+    priority: int = Field(..., ge=1)
+    api_key: Optional[str] = None
+
+
+def default_pixabay_key_slots() -> list[StoredPixabayKeySlot]:
+    """Return the default primary Pixabay API key slot."""
+    return [
+        StoredPixabayKeySlot(
+            id="pixabay_1",
+            name="Pixabay #1",
+            enabled=True,
+            priority=1,
+        )
+    ]
+
+
+class PixabayKeySlotUpdate(BaseModel):
+    """Create/update/delete payload for one Pixabay API key slot."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(..., min_length=1)
+    name: Optional[str] = None
+    enabled: Optional[bool] = None
+    priority: Optional[int] = Field(default=None, ge=1)
+    api_key: Optional[str] = None
+    delete: bool = False
+
+
+class PublicPixabayKeySlot(BaseModel):
+    """Safe masked Pixabay API key slot representation exposed by GET/PUT /api/settings."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    name: str
+    enabled: bool
+    priority: int
+    configured: bool
+    masked_key: Optional[str] = None
+
+
+class TestPixabaySlotRequest(BaseModel):
+    """Optional unsaved API key override when testing connectivity for a Pixabay slot."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    api_key: Optional[str] = None
+
+
+class TestPixabaySlotResponse(BaseModel):
+    """Result returned by POST /api/settings/test-pixabay/{slot_id} without leaking secrets."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ok: bool
+    slot_id: str
+    latency_ms: int = Field(..., ge=0)
+    message: str
+
+
 class StoredSettings(BaseModel):
     """On-disk settings schema saved inside local app data config.json."""
 
@@ -196,6 +265,7 @@ class StoredSettings(BaseModel):
 
     coverr_api_key: Optional[str] = None
     pixabay_api_key: Optional[str] = None
+    pixabay_key_slots: list[StoredPixabayKeySlot] = Field(default_factory=default_pixabay_key_slots)
     smithsonian_api_key: Optional[str] = None
     europeana_api_key: Optional[str] = None
     ai_providers: list[StoredAIProviderSlot] = Field(default_factory=default_ai_provider_slots)
@@ -231,16 +301,77 @@ class StoredSettings(BaseModel):
                         slot["model"] = str(legacy_model).strip()
                     break
             copied["ai_providers"] = slots_list
+
+        raw_pixabay = copied.get("pixabay_api_key")
+        legacy_pixabay = str(raw_pixabay).strip() if raw_pixabay is not None else ""
+        raw_pixabay_slots = copied.get("pixabay_key_slots")
+        if raw_pixabay_slots is None:
+            pix_slots_list = [s.model_dump() for s in default_pixabay_key_slots()]
+        else:
+            pix_slots_list = [
+                s.model_dump() if isinstance(s, StoredPixabayKeySlot) else dict(s)
+                for s in raw_pixabay_slots
+            ]
+            if not pix_slots_list:
+                pix_slots_list = [s.model_dump() for s in default_pixabay_key_slots()]
+
+        if legacy_pixabay:
+            has_any_slot_key = any(str(s.get("api_key") or "").strip() for s in pix_slots_list)
+            if not has_any_slot_key:
+                target_slot = next(
+                    (s for s in pix_slots_list if s.get("id") == "pixabay_1"),
+                    pix_slots_list[0],
+                )
+                target_slot["api_key"] = legacy_pixabay
+                target_slot["enabled"] = True
+        copied["pixabay_key_slots"] = pix_slots_list
         return copied
+
+    @model_validator(mode="after")
+    def _sync_pixabay_primary_key(self) -> StoredSettings:
+        if not self.pixabay_key_slots:
+            self.pixabay_key_slots = default_pixabay_key_slots()
+        primary = self.primary_pixabay_slot()
+        if primary and primary.api_key and primary.api_key.strip():
+            self.pixabay_api_key = primary.api_key.strip()
+        else:
+            self.pixabay_api_key = None
+        return self
 
     def sorted_ai_slots(self) -> list[StoredAIProviderSlot]:
         return sorted(self.ai_providers, key=lambda slot: slot.priority)
+
+    def sorted_pixabay_slots(self) -> list[StoredPixabayKeySlot]:
+        return sorted(self.pixabay_key_slots, key=lambda slot: (slot.priority, slot.id))
+
+    def active_pixabay_slots(self) -> list[StoredPixabayKeySlot]:
+        return [
+            slot
+            for slot in self.sorted_pixabay_slots()
+            if slot.enabled and slot.api_key and slot.api_key.strip()
+        ]
 
     def get_slot(self, slot_id: str) -> Optional[StoredAIProviderSlot]:
         for slot in self.ai_providers:
             if slot.id == slot_id:
                 return slot
         return None
+
+    def get_pixabay_slot(self, slot_id: str) -> Optional[StoredPixabayKeySlot]:
+        for slot in self.pixabay_key_slots:
+            if slot.id == slot_id:
+                return slot
+        return None
+
+    def primary_pixabay_slot(self) -> Optional[StoredPixabayKeySlot]:
+        sorted_slots = self.sorted_pixabay_slots()
+        for slot in sorted_slots:
+            if slot.enabled and slot.api_key and slot.api_key.strip():
+                return slot
+        for slot in sorted_slots:
+            if slot.api_key and slot.api_key.strip():
+                return slot
+        return sorted_slots[0] if sorted_slots else None
 
     def primary_gemini_slot(self) -> Optional[StoredAIProviderSlot]:
         gemini_slots = [s for s in self.sorted_ai_slots() if s.provider == "gemini"]
@@ -262,6 +393,9 @@ class StoredSettings(BaseModel):
         for slot in self.ai_providers:
             if slot.api_key and slot.api_key.strip():
                 secrets.append(slot.api_key.strip())
+        for pix_slot in self.pixabay_key_slots:
+            if pix_slot.api_key and pix_slot.api_key.strip():
+                secrets.append(pix_slot.api_key.strip())
         return secrets
 
 
@@ -272,6 +406,7 @@ class SettingsUpdateRequest(BaseModel):
 
     coverr_api_key: Optional[str] = None
     pixabay_api_key: Optional[str] = None
+    pixabay_key_slots: Optional[list[PixabayKeySlotUpdate]] = None
     smithsonian_api_key: Optional[str] = None
     europeana_api_key: Optional[str] = None
     ai_providers: Optional[list[AIProviderSlotUpdate]] = None
@@ -318,6 +453,7 @@ class SettingsResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     keys: SettingsKeysStatus
+    pixabay_key_slots: list[PublicPixabayKeySlot] = Field(default_factory=list)
     ai_providers: list[PublicAIProviderSlot] = Field(default_factory=list)
     enable_real_photos: bool = True
     ai_clip_verification: bool = True
