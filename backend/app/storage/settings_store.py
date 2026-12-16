@@ -100,11 +100,10 @@ class SettingsStore:
             return StoredSettings()
 
         raw: dict[str, Any] = json.loads(self.config_file.read_text(encoding="utf-8"))
-        # Strip removed Pexels key from loaded raw dict while migrating legacy Gemini/Pixabay keys.
+        # Migrate legacy Gemini/Pixabay keys while retaining optional Pexels/Unsplash keys.
         legacy_gemini_key = _normalize_optional_value(raw.pop("gemini_api_key", None))
         legacy_gemini_model = _normalize_optional_value(raw.pop("gemini_model", None))
         legacy_pixabay_key = _normalize_optional_value(raw.get("pixabay_api_key"))
-        raw.pop("pexels_api_key", None)
 
         settings = StoredSettings.model_validate(raw)
         slots = _ensure_all_default_slots(settings.ai_providers)
@@ -173,6 +172,8 @@ class SettingsStore:
 
             for field_name in (
                 "coverr_api_key",
+                "pexels_api_key",
+                "unsplash_access_key",
                 "smithsonian_api_key",
                 "europeana_api_key",
                 "visual_scoring_mode",
@@ -182,7 +183,11 @@ class SettingsStore:
                         getattr(patch, field_name)
                     )
 
-            for bool_field in ("enable_real_photos", "ai_clip_verification"):
+            for bool_field in (
+                "enable_real_photos",
+                "ai_clip_verification",
+                "reuse_past_project_media",
+            ):
                 if bool_field in patch.model_fields_set:
                     val = getattr(patch, bool_field)
                     if val is not None:
@@ -319,6 +324,8 @@ class SettingsStore:
     def to_public_response(self, stored: StoredSettings) -> SettingsResponse:
         """Convert stored settings into a strictly masked public response."""
         coverr_masked = mask_api_key(stored.coverr_api_key)
+        pexels_masked = mask_api_key(stored.pexels_api_key)
+        unsplash_masked = mask_api_key(stored.unsplash_access_key)
         smithsonian_masked = mask_api_key(stored.smithsonian_api_key)
         europeana_masked = mask_api_key(stored.europeana_api_key)
 
@@ -401,6 +408,8 @@ class SettingsStore:
             keys=SettingsKeysStatus(
                 coverr=ApiKeyStatus(configured=coverr_masked is not None, masked=coverr_masked),
                 pixabay=ApiKeyStatus(configured=pixabay_masked is not None, masked=pixabay_masked),
+                pexels=ApiKeyStatus(configured=pexels_masked is not None, masked=pexels_masked),
+                unsplash=ApiKeyStatus(configured=unsplash_masked is not None, masked=unsplash_masked),
                 smithsonian=ApiKeyStatus(
                     configured=smithsonian_masked is not None,
                     masked=smithsonian_masked,
@@ -415,6 +424,7 @@ class SettingsStore:
             ai_providers=public_slots,
             enable_real_photos=stored.enable_real_photos,
             ai_clip_verification=stored.ai_clip_verification,
+            reuse_past_project_media=stored.reuse_past_project_media,
             pacing_sections=stored.pacing_sections,
             gemini_model=effective_gemini_model,
             gemini_model_override=gemini_override,

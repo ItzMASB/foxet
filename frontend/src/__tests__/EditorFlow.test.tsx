@@ -308,7 +308,7 @@ describe("EditorScreen swap, auto-save before Export, cancel, and Build ZIP", ()
     );
 
     // Clear needs_review to create unsaved edit.
-    await user.click(screen.getByRole("button", { name: /Needs review/i }));
+    await user.click(screen.getByRole("button", { name: /^Needs review$/i }));
     await user.click(screen.getByRole("button", { name: "Export" }));
 
     expect(
@@ -497,5 +497,238 @@ describe("EditorScreen swap, auto-save before Export, cancel, and Build ZIP", ()
     await user.click(screen.getByRole("button", { name: "Export" }));
     expect(await screen.findByText("Estimating...")).toBeInTheDocument();
     expect(await screen.findByText("ETA 15s", {}, { timeout: 3000 })).toBeInTheDocument();
+  });
+
+  it("filters by All / Needs Review / Real Photos and jumps flagged scenes via J/K shortcuts", async () => {
+    const base = makeTimeline();
+    const flaggedPhoto = makeClip("wikimedia", "404", 0.42, "image");
+    const tl: Timeline = {
+      ...base,
+      scenes: [
+        base.scenes[0], // needs_review: true, video
+        base.scenes[1], // needs_review: false, image
+        {
+          ...base.scenes[1],
+          id: "scene_003",
+          index: 2,
+          start_sec: 4.0,
+          end_sec: 6.0,
+          spoken_line: "Third scene metaphor auto-fill.",
+          selected_clip: flaggedPhoto,
+          needs_review: true,
+          low_confidence: true,
+          review_reason: "Auto-filled metaphor fallback",
+        },
+      ],
+    };
+
+    const user = userEvent.setup();
+    const { container } = render(
+      <EditorScreen
+        timeline={tl}
+        onTimelineUpdated={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("Auto-filled metaphor")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "All (3)" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+
+    // Filter to Needs Review / Low Confidence (scene_001 and scene_003)
+    await user.click(
+      screen.getByRole("button", { name: "Needs Review / Low Confidence (2)" }),
+    );
+    expect(screen.getByLabelText("Scene 1")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Scene 2")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Scene 3")).toBeInTheDocument();
+
+    // Filter to Real Photos (scene_002 and scene_003)
+    await user.click(screen.getByRole("button", { name: "Real Photos (2)" }));
+    expect(screen.queryByLabelText("Scene 1")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Scene 2")).toBeInTheDocument();
+    expect(screen.getByLabelText("Scene 3")).toBeInTheDocument();
+
+    // Return to All and test J / K jump across flagged scenes
+    await user.click(screen.getByRole("button", { name: "All (3)" }));
+    await user.keyboard("j");
+    expect(container.querySelector('[data-scene-id="scene_001"]')?.className).toContain(
+      "ring-2",
+    );
+
+    await user.keyboard("j");
+    expect(container.querySelector('[data-scene-id="scene_003"]')?.className).toContain(
+      "ring-2",
+    );
+
+    await user.keyboard("k");
+    expect(container.querySelector('[data-scene-id="scene_001"]')?.className).toContain(
+      "ring-2",
+    );
+
+    // Typing j inside an <input> must NOT shift focus ring away from scene_001
+    const searchInput = screen.getByLabelText("Custom search for Scene 1");
+    await user.type(searchInput, "jj");
+    expect(container.querySelector('[data-scene-id="scene_001"]')?.className).toContain(
+      "ring-2",
+    );
+  });
+
+  it("re-rolls weak scenes and exports/imports Scene Blueprint cleanly", async () => {
+    const timeline = makeTimeline();
+    const improvedClip = makeClip("pixabay", "909", 0.93, "video");
+    const updatedAfterReroll: Timeline = {
+      ...timeline,
+      scenes: [
+        {
+          ...timeline.scenes[0],
+          selected_clip: improvedClip,
+          match_score: 0.93,
+          needs_review: false,
+          low_confidence: false,
+          review_reason: null,
+        },
+        timeline.scenes[1],
+      ],
+    };
+    const updatedAfterImport: Timeline = {
+      ...updatedAfterReroll,
+      metadata: {
+        ...updatedAfterReroll.metadata,
+        story_theme: "deep space exploration",
+      },
+      scenes: [
+        {
+          ...updatedAfterReroll.scenes[0],
+          visual_query: "rocket launch pad sunset",
+          metaphor_query: "lit fuse glowing embers",
+        },
+        updatedAfterReroll.scenes[1],
+      ],
+    };
+
+    const importPayloads: Array<{ story_theme?: string; reroll_after_import?: boolean }> = [];
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === `/api/projects/${timeline.project.id}/reroll-weak` && init?.method === "POST") {
+        return jsonResponse({
+          timeline: updatedAfterReroll,
+          rerolled_scene_ids: ["scene_001"],
+          improved_count: 1,
+          remaining_weak_count: 0,
+          warnings: [],
+        });
+      }
+      if (url === `/api/projects/${timeline.project.id}/blueprint` && (!init?.method || init.method === "GET")) {
+        return jsonResponse({
+          project_id: timeline.project.id,
+          project_name: timeline.project.name,
+          story_theme: "spaceflight history",
+          paste_prompt: "Rewrite these scenes with creative stock metaphors.",
+          scenes: [
+            {
+              scene_id: "scene_001",
+              scene_index: 0,
+              start_sec: 0,
+              end_sec: 2,
+              duration_sec: 2,
+              spoken_line: "First scene narration.",
+              preferred_media_type: "video",
+              primary_query: "first scene",
+              metaphor_query: "hourglass sand closeup",
+              broad_query: "space mission",
+              needs_review: true,
+              low_confidence: false,
+            },
+          ],
+        });
+      }
+      if (url === `/api/projects/${timeline.project.id}/blueprint` && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as {
+          story_theme?: string;
+          reroll_after_import?: boolean;
+        };
+        importPayloads.push(body);
+        return jsonResponse({
+          timeline: updatedAfterImport,
+          updated_scene_ids: ["scene_001"],
+          rerolled_scene_ids: ["scene_001"],
+          warnings: [],
+        });
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    });
+
+    const onTimelineUpdated = vi.fn();
+    const onNotify = vi.fn();
+    const user = userEvent.setup();
+
+    render(
+      <EditorScreen
+        timeline={timeline}
+        onTimelineUpdated={onTimelineUpdated}
+        onNotify={onNotify}
+      />,
+    );
+
+    // Re-roll Weak Scenes
+    await user.click(screen.getByRole("button", { name: "Re-roll Weak Scenes" }));
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        `/api/projects/${timeline.project.id}/reroll-weak`,
+        expect.objectContaining({ method: "POST" }),
+      );
+    });
+    expect(onTimelineUpdated).toHaveBeenCalledWith(updatedAfterReroll);
+    expect(
+      onNotify.mock.calls.some(([msg]) =>
+        String(msg).includes("Re-rolled 1 weak scene (1 improved, 0 remaining)"),
+      ),
+    ).toBe(true);
+
+    // Export Blueprint modal
+    await user.click(screen.getByRole("button", { name: "Export Blueprint" }));
+    expect(await screen.findByText("Export Scene Blueprint")).toBeInTheDocument();
+    expect(
+      await screen.findByDisplayValue("Rewrite these scenes with creative stock metaphors."),
+    ).toBeInTheDocument();
+    await user.click(screen.getByLabelText("Close blueprint modal"));
+
+    // Import Blueprint modal
+    await user.click(screen.getByRole("button", { name: "Import Blueprint" }));
+    expect(await screen.findByText("Import Scene Blueprint")).toBeInTheDocument();
+    const jsonBox = screen.getByLabelText("Paste Blueprint JSON");
+    await user.click(jsonBox);
+    await user.paste(
+      JSON.stringify({
+        story_theme: "deep space exploration",
+        scenes: [
+          {
+            scene_id: "scene_001",
+            primary_query: "rocket launch pad sunset",
+            metaphor_query: "lit fuse glowing embers",
+          },
+        ],
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "Apply Blueprint" }));
+
+    await waitFor(() => {
+      expect(importPayloads).toHaveLength(1);
+    });
+    expect(importPayloads[0]).toEqual({
+      story_theme: "deep space exploration",
+      scenes: [
+        {
+          scene_id: "scene_001",
+          primary_query: "rocket launch pad sunset",
+          metaphor_query: "lit fuse glowing embers",
+        },
+      ],
+      reroll_after_import: true,
+    });
+    expect(onTimelineUpdated).toHaveBeenCalledWith(updatedAfterImport);
   });
 });

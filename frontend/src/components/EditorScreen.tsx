@@ -1,21 +1,28 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Archive,
   CheckCircle2,
   ClipboardCopy,
   Download,
+  FileText,
   Film,
   Image as ImageIcon,
+  RefreshCw,
   Save,
   SlidersHorizontal,
+  Upload,
+  X,
   XCircle,
   AlertTriangle,
 } from "lucide-react";
 import {
   buildExportZip,
   cancelExport,
+  exportSceneBlueprint,
   getExportStatus,
   getExportZipDownloadUrl,
+  importSceneBlueprint,
+  rerollWeakScenes,
   saveTimeline,
   startExport,
   uploadSceneClip,
@@ -25,12 +32,16 @@ import type {
   ExportStatus,
   MediaClip,
   ResolutionPreset,
+  Scene,
+  SceneBlueprintExportResponse,
+  SceneBlueprintImportRequest,
   Timeline,
 } from "../types/contract";
 import { formatDurationShort } from "../utils/format";
 import { SceneCard } from "./SceneCard";
 
 const SCENES_PER_PAGE = 40;
+type SceneFilterMode = "all" | "flagged" | "photos";
 
 interface EditorScreenProps {
   timeline: Timeline;
@@ -45,10 +56,12 @@ export function EditorScreen({
 }: EditorScreenProps) {
   const [draft, setDraft] = useState<Timeline>(timeline);
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
-  const [reviewFilterOnly, setReviewFilterOnly] = useState(false);
+  const [filterMode, setFilterMode] = useState<SceneFilterMode>("all");
+  const [focusedSceneId, setFocusedSceneId] = useState<string | null>(null);
   const [visibleCount, setVisibleCount] = useState(SCENES_PER_PAGE);
   const [savingEdits, setSavingEdits] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [rerollingWeak, setRerollingWeak] = useState(false);
 
   const [resolutionPreset, setResolutionPreset] =
     useState<ResolutionPreset>("1080p");
@@ -61,16 +74,29 @@ export function EditorScreen({
   const [buildingZip, setBuildingZip] = useState(false);
   const [noMatchConfirmOpen, setNoMatchConfirmOpen] = useState(false);
 
+  const [blueprintModalMode, setBlueprintModalMode] = useState<
+    "export" | "import" | null
+  >(null);
+  const [blueprintData, setBlueprintData] =
+    useState<SceneBlueprintExportResponse | null>(null);
+  const [blueprintLoading, setBlueprintLoading] = useState(false);
+  const [blueprintError, setBlueprintError] = useState<string | null>(null);
+  const [blueprintImportText, setBlueprintImportText] = useState("");
+  const [blueprintRerollAfterImport, setBlueprintRerollAfterImport] =
+    useState(true);
+  const [blueprintApplying, setBlueprintApplying] = useState(false);
+
   useEffect(() => {
     setDraft(timeline);
     setHasUnsavedChanges(false);
     setSaveError(null);
+    setFocusedSceneId(null);
     setVisibleCount(SCENES_PER_PAGE);
   }, [timeline]);
 
   useEffect(() => {
     setVisibleCount(SCENES_PER_PAGE);
-  }, [reviewFilterOnly]);
+  }, [filterMode]);
 
   useEffect(() => {
     if (
@@ -128,6 +154,7 @@ export function EditorScreen({
           match_score: chosenAlt.match_score,
           source_attribution: chosenAlt.attribution,
           needs_review: false,
+          low_confidence: false,
           review_reason: null,
         };
       }),
@@ -161,7 +188,12 @@ export function EditorScreen({
       ...prev,
       scenes: prev.scenes.map((scene) =>
         scene.id === sceneId
-          ? { ...scene, needs_review: false, review_reason: null }
+          ? {
+              ...scene,
+              needs_review: false,
+              low_confidence: false,
+              review_reason: null,
+            }
           : scene
       ),
     }));
@@ -192,6 +224,7 @@ export function EditorScreen({
           match_score: candidate.match_score,
           source_attribution: candidate.attribution,
           needs_review: false,
+          low_confidence: false,
           review_reason: null,
         };
       }),
@@ -324,16 +357,264 @@ export function EditorScreen({
     }
   };
 
+  const isFlaggedScene = useCallback(
+    (scene: Scene) =>
+      Boolean(
+        scene.needs_review ||
+          scene.low_confidence ||
+          scene.selected_clip === null,
+      ),
+    [],
+  );
+
+  const handleRerollWeakScenes = async () => {
+    setRerollingWeak(true);
+    setExportError(null);
+    setSaveError(null);
+    try {
+      if (hasUnsavedChanges) {
+        const saved = await persistEdits();
+        if (!saved) {
+          return;
+        }
+      }
+      const res = await rerollWeakScenes(draft.project.id);
+      setDraft(res.timeline);
+      setHasUnsavedChanges(false);
+      onTimelineUpdated(res.timeline);
+      const rerolledCount = res.rerolled_scene_ids.length;
+      onNotify(
+        `Re-rolled ${rerolledCount} weak scene${rerolledCount === 1 ? "" : "s"} (${res.improved_count} improved, ${res.remaining_weak_count} remaining).`,
+        res.improved_count > 0 ? "success" : "info",
+      );
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : "Failed to re-roll weak scenes.";
+      setSaveError(msg);
+      onNotify(msg, "error");
+    } finally {
+      setRerollingWeak(false);
+    }
+  };
+
+  const handleOpenExportBlueprint = async () => {
+    setBlueprintModalMode("export");
+    setBlueprintLoading(true);
+    setBlueprintError(null);
+    try {
+      if (hasUnsavedChanges) {
+        const saved = await persistEdits();
+        if (!saved) {
+          setBlueprintError(
+            "Failed to save pending edits before exporting blueprint.",
+          );
+          setBlueprintLoading(false);
+          return;
+        }
+      }
+      const data = await exportSceneBlueprint(draft.project.id);
+      setBlueprintData(data);
+    } catch (err) {
+      setBlueprintError(
+        err instanceof Error ? err.message : "Failed to load scene blueprint.",
+      );
+    } finally {
+      setBlueprintLoading(false);
+    }
+  };
+
+  const handleOpenImportBlueprint = () => {
+    setBlueprintModalMode("import");
+    setBlueprintError(null);
+  };
+
+  const handleCopyBlueprintText = async (text: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      onNotify(label, "success");
+    } catch {
+      onNotify("Unable to copy to clipboard.", "error");
+    }
+  };
+
+  const handleDownloadBlueprintJson = () => {
+    if (!blueprintData || typeof URL.createObjectURL !== "function") {
+      return;
+    }
+    const blob = new Blob([JSON.stringify(blueprintData, null, 2)], {
+      type: "application/json",
+    });
+    const objectUrl = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = objectUrl;
+    anchor.download = `foxet-blueprint-${draft.project.id}.json`;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+  };
+
+  const handleBlueprintFileChange = (
+    e: React.ChangeEvent<HTMLInputElement>,
+  ) => {
+    const file = e.target.files?.[0];
+    if (!file) {
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === "string") {
+        setBlueprintImportText(reader.result);
+        setBlueprintError(null);
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = "";
+  };
+
+  const handleApplyBlueprintImport = async () => {
+    setBlueprintApplying(true);
+    setBlueprintError(null);
+    try {
+      let parsed: Partial<SceneBlueprintImportRequest>;
+      try {
+        parsed = JSON.parse(
+          blueprintImportText,
+        ) as Partial<SceneBlueprintImportRequest>;
+      } catch {
+        setBlueprintError("Invalid JSON. Please paste valid blueprint JSON.");
+        return;
+      }
+      if (!parsed || !Array.isArray(parsed.scenes) || parsed.scenes.length === 0) {
+        setBlueprintError(
+          "Blueprint JSON must include a non-empty 'scenes' array.",
+        );
+        return;
+      }
+      const res = await importSceneBlueprint(draft.project.id, {
+        story_theme:
+          typeof parsed.story_theme === "string"
+            ? parsed.story_theme
+            : undefined,
+        scenes: parsed.scenes,
+        reroll_after_import: blueprintRerollAfterImport,
+      });
+      setDraft(res.timeline);
+      setHasUnsavedChanges(false);
+      onTimelineUpdated(res.timeline);
+      setBlueprintModalMode(null);
+      const updatedCount = res.updated_scene_ids.length;
+      const rerolledCount = res.rerolled_scene_ids.length;
+      onNotify(
+        `Applied blueprint to ${updatedCount} scene(s)${
+          rerolledCount > 0 ? ` and refreshed ${rerolledCount} clip(s)` : ""
+        }.`,
+        "success",
+      );
+    } catch (err) {
+      setBlueprintError(
+        err instanceof Error ? err.message : "Failed to apply scene blueprint.",
+      );
+    } finally {
+      setBlueprintApplying(false);
+    }
+  };
+
   const totalClips = draft.scenes.length;
   const realPhotosCount = draft.scenes.filter(
     (s) => s.selected_clip?.media_type === "image"
   ).length;
   const toReviewCount = draft.scenes.filter((s) => s.needs_review).length;
+  const flaggedScenes = useMemo(
+    () => draft.scenes.filter(isFlaggedScene),
+    [draft.scenes, isFlaggedScene],
+  );
+  const flaggedCount = flaggedScenes.length;
 
-  const displayedScenes = reviewFilterOnly
-    ? draft.scenes.filter((s) => s.needs_review)
-    : draft.scenes;
+  const displayedScenes = useMemo(() => {
+    if (filterMode === "flagged") {
+      return flaggedScenes;
+    }
+    if (filterMode === "photos") {
+      return draft.scenes.filter(
+        (s) => s.selected_clip?.media_type === "image",
+      );
+    }
+    return draft.scenes;
+  }, [draft.scenes, filterMode, flaggedScenes]);
+
   const visibleScenes = displayedScenes.slice(0, visibleCount);
+
+  useEffect(() => {
+    if (noMatchConfirmOpen || blueprintModalMode !== null) {
+      return;
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey) {
+        return;
+      }
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const key = event.key.toLowerCase();
+      if (key !== "j" && key !== "k") {
+        return;
+      }
+      if (flaggedScenes.length === 0) {
+        return;
+      }
+      const currentIdx = focusedSceneId
+        ? flaggedScenes.findIndex((s) => s.id === focusedSceneId)
+        : -1;
+      const nextIdx =
+        key === "j"
+          ? currentIdx === -1
+            ? 0
+            : (currentIdx + 1) % flaggedScenes.length
+          : currentIdx <= 0
+            ? flaggedScenes.length - 1
+            : currentIdx - 1;
+      const targetScene = flaggedScenes[nextIdx];
+      setFocusedSceneId(targetScene.id);
+
+      if (filterMode === "photos") {
+        setFilterMode("flagged");
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    blueprintModalMode,
+    filterMode,
+    flaggedScenes,
+    focusedSceneId,
+    noMatchConfirmOpen,
+  ]);
+
+  useEffect(() => {
+    if (!focusedSceneId) {
+      return;
+    }
+    const displayedIdx = displayedScenes.findIndex(
+      (s) => s.id === focusedSceneId,
+    );
+    if (displayedIdx >= visibleCount) {
+      setVisibleCount(displayedIdx + SCENES_PER_PAGE);
+      return;
+    }
+    const el = document.querySelector(`[data-scene-id="${focusedSceneId}"]`);
+    if (el && typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [displayedScenes, focusedSceneId, visibleCount]);
 
   const isExportActive =
     exportStatus?.status === "queued" || exportStatus?.status === "running";
@@ -426,10 +707,14 @@ export function EditorScreen({
 
             <button
               type="button"
-              onClick={() => setReviewFilterOnly((prev) => !prev)}
-              aria-pressed={reviewFilterOnly}
+              onClick={() =>
+                setFilterMode((prev) =>
+                  prev === "flagged" ? "all" : "flagged",
+                )
+              }
+              aria-pressed={filterMode === "flagged"}
               className={`glass-panel p-2.5 text-center transition ${
-                reviewFilterOnly
+                filterMode === "flagged"
                   ? "ring-2 ring-amber-500"
                   : "hover:border-amber-500/50"
               }`}
@@ -642,25 +927,116 @@ export function EditorScreen({
       </div>
 
       <div className="space-y-4">
-        {reviewFilterOnly && (
-          <div className="glass-panel flex items-center justify-between px-4 py-2.5 text-xs">
-            <span className="font-medium text-slate-700 dark:text-slate-200">
-              Showing {displayedScenes.length} scene
-              {displayedScenes.length === 1 ? "" : "s"} needing review
-            </span>
+        <div
+          data-testid="scene-filter-toolbar"
+          className="glass-panel flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5"
+        >
+          <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
-              onClick={() => setReviewFilterOnly(false)}
-              className="font-semibold text-amber-700 underline dark:text-amber-300"
+              onClick={() => setFilterMode("all")}
+              aria-pressed={filterMode === "all"}
+              className={`rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
+                filterMode === "all"
+                  ? "bg-slate-900 text-white dark:bg-white dark:text-slate-900"
+                  : "text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-white/10"
+              }`}
             >
-              Show all scenes
+              All ({totalClips})
+            </button>
+            <button
+              type="button"
+              onClick={() => setFilterMode("flagged")}
+              aria-pressed={filterMode === "flagged"}
+              className={`rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
+                filterMode === "flagged"
+                  ? "bg-amber-600 text-white"
+                  : "text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-white/10"
+              }`}
+            >
+              Needs Review / Low Confidence ({flaggedCount})
+            </button>
+            <button
+              type="button"
+              onClick={() => setFilterMode("photos")}
+              aria-pressed={filterMode === "photos"}
+              className={`rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
+                filterMode === "photos"
+                  ? "bg-sky-600 text-white"
+                  : "text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-white/10"
+              }`}
+            >
+              Real Photos ({realPhotosCount})
             </button>
           </div>
-        )}
+
+          <div className="flex flex-wrap items-center gap-2">
+            {flaggedCount > 0 && (
+              <span className="hidden text-[11px] font-medium text-slate-500 dark:text-slate-400 sm:inline">
+                J / K: jump flagged
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => void handleRerollWeakScenes()}
+              disabled={
+                rerollingWeak ||
+                flaggedCount === 0 ||
+                isExportActive ||
+                savingEdits
+              }
+              title={
+                flaggedCount === 0
+                  ? "No flagged or low-confidence scenes to re-roll"
+                  : "Re-generate queries and re-search clips for flagged scenes"
+              }
+              className="glass-btn inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${rerollingWeak ? "animate-spin" : ""}`}
+              />
+              <span>
+                {rerollingWeak ? "Re-rolling..." : "Re-roll Weak Scenes"}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleOpenExportBlueprint()}
+              disabled={blueprintLoading}
+              className="glass-btn inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold disabled:opacity-50"
+            >
+              <FileText className="h-3.5 w-3.5" />
+              <span>Export Blueprint</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleOpenImportBlueprint}
+              className="glass-btn inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              <span>Import Blueprint</span>
+            </button>
+          </div>
+        </div>
 
         {displayedScenes.length === 0 ? (
-          <div className="glass-card p-8 text-center text-sm text-slate-600 dark:text-slate-300">
-            All scenes have been reviewed!
+          <div className="glass-card space-y-2 p-8 text-center text-sm text-slate-600 dark:text-slate-300">
+            <p>
+              {filterMode === "flagged"
+                ? "All scenes have been reviewed!"
+                : filterMode === "photos"
+                  ? "No real photo scenes in this timeline."
+                  : "No scenes in this timeline."}
+            </p>
+            {filterMode !== "all" && (
+              <button
+                type="button"
+                onClick={() => setFilterMode("all")}
+                className="text-xs font-semibold text-amber-700 underline dark:text-amber-300"
+              >
+                Show all scenes
+              </button>
+            )}
           </div>
         ) : (
           <>
@@ -669,6 +1045,7 @@ export function EditorScreen({
                 key={scene.id}
                 projectId={draft.project.id}
                 scene={scene}
+                isFocused={scene.id === focusedSceneId}
                 onSwapAlternate={handleSwapAlternate}
                 onChangeTrimStart={handleChangeTrimStart}
                 onClearNeedsReview={handleClearNeedsReview}
@@ -747,7 +1124,7 @@ export function EditorScreen({
                 type="button"
                 onClick={() => {
                   setNoMatchConfirmOpen(false);
-                  setReviewFilterOnly(true);
+                  setFilterMode("flagged");
                 }}
                 className="glass-btn px-4 py-2 text-xs font-semibold"
               >
@@ -761,6 +1138,197 @@ export function EditorScreen({
                 Export Anyway
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {blueprintModalMode && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-sm">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="blueprint-modal-title"
+            className="glass-card max-h-[90vh] w-full max-w-2xl space-y-4 overflow-y-auto p-6"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2
+                  id="blueprint-modal-title"
+                  className="text-base font-bold text-slate-900 dark:text-white"
+                >
+                  {blueprintModalMode === "export"
+                    ? "Export Scene Blueprint"
+                    : "Import Scene Blueprint"}
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                  {blueprintModalMode === "export"
+                    ? "Share paced scenes and timestamps with Gemini or Antigravity, then re-import updated queries."
+                    : "Paste edited blueprint JSON or load a .json file to update queries and visual targets."}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setBlueprintModalMode(null)}
+                aria-label="Close blueprint modal"
+                className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-white/10"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {blueprintError && (
+              <p
+                role="alert"
+                className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-2.5 text-xs text-rose-700 dark:text-rose-200"
+              >
+                {blueprintError}
+              </p>
+            )}
+
+            {blueprintModalMode === "export" ? (
+              blueprintLoading ? (
+                <div className="py-8 text-center text-xs text-slate-500 dark:text-slate-400">
+                  Loading scene blueprint...
+                </div>
+              ) : blueprintData ? (
+                <div className="space-y-4">
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <label
+                        htmlFor="blueprint-paste-prompt"
+                        className="text-xs font-semibold text-slate-700 dark:text-slate-200"
+                      >
+                        Ready-to-Paste AI Prompt
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleCopyBlueprintText(
+                            blueprintData.paste_prompt,
+                            "Blueprint prompt copied to clipboard.",
+                          )
+                        }
+                        className="glass-btn inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold"
+                      >
+                        <ClipboardCopy className="h-3 w-3" />
+                        <span>Copy Prompt</span>
+                      </button>
+                    </div>
+                    <textarea
+                      id="blueprint-paste-prompt"
+                      readOnly
+                      rows={5}
+                      value={blueprintData.paste_prompt}
+                      className="glass-input w-full font-mono text-[11px]"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label
+                        htmlFor="blueprint-export-json"
+                        className="text-xs font-semibold text-slate-700 dark:text-slate-200"
+                      >
+                        Blueprint JSON ({blueprintData.scenes.length} scenes)
+                      </label>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleCopyBlueprintText(
+                              JSON.stringify(blueprintData, null, 2),
+                              "Blueprint JSON copied to clipboard.",
+                            )
+                          }
+                          className="glass-btn inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold"
+                        >
+                          <ClipboardCopy className="h-3 w-3" />
+                          <span>Copy JSON</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleDownloadBlueprintJson}
+                          className="primary-gradient-btn inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold"
+                        >
+                          <Download className="h-3 w-3" />
+                          <span>Download JSON</span>
+                        </button>
+                      </div>
+                    </div>
+                    <textarea
+                      id="blueprint-export-json"
+                      readOnly
+                      rows={8}
+                      value={JSON.stringify(blueprintData, null, 2)}
+                      className="glass-input w-full font-mono text-[11px]"
+                    />
+                  </div>
+                </div>
+              ) : null
+            ) : (
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label
+                    htmlFor="blueprint-import-json"
+                    className="text-xs font-semibold text-slate-700 dark:text-slate-200"
+                  >
+                    Paste Blueprint JSON
+                  </label>
+                  <label className="glass-btn inline-flex cursor-pointer items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold">
+                    <Upload className="h-3 w-3" />
+                    <span>Load .json file</span>
+                    <input
+                      type="file"
+                      accept=".json,application/json"
+                      onChange={handleBlueprintFileChange}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
+
+                <textarea
+                  id="blueprint-import-json"
+                  rows={9}
+                  value={blueprintImportText}
+                  onChange={(e) => {
+                    setBlueprintImportText(e.target.value);
+                    setBlueprintError(null);
+                  }}
+                  placeholder='{"story_theme": "...", "scenes": [{"scene_id": "scene_0001", "primary_query": "..."}]}'
+                  className="glass-input w-full font-mono text-[11px]"
+                />
+
+                <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-700 dark:text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={blueprintRerollAfterImport}
+                    onChange={(e) =>
+                      setBlueprintRerollAfterImport(e.target.checked)
+                    }
+                    className="h-4 w-4 rounded border-slate-300 text-amber-600 focus:ring-amber-500"
+                  />
+                  <span>Re-search clips after import</span>
+                </label>
+
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setBlueprintModalMode(null)}
+                    className="glass-btn px-4 py-2 text-xs font-semibold"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={blueprintApplying || !blueprintImportText.trim()}
+                    onClick={() => void handleApplyBlueprintImport()}
+                    className="primary-gradient-btn px-4 py-2 text-xs font-semibold disabled:opacity-50"
+                  >
+                    {blueprintApplying ? "Applying..." : "Apply Blueprint"}
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

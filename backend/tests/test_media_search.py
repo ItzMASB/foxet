@@ -172,7 +172,7 @@ async def test_no_stock_keys_degrades_gracefully_with_needs_review() -> None:
         StoredSettings(),
     )
     assert result.providers_queried == []
-    assert any("No Coverr or Pixabay" in w for w in result.warnings)
+    assert any("Coverr" in w and "Pixabay" in w and "Pexels" in w for w in result.warnings)
     for scene in scenes:
         match = result.matches_by_scene_id[scene.id]
         assert match.selected_clip is None

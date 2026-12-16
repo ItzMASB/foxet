@@ -266,11 +266,14 @@ class StoredSettings(BaseModel):
     coverr_api_key: Optional[str] = None
     pixabay_api_key: Optional[str] = None
     pixabay_key_slots: list[StoredPixabayKeySlot] = Field(default_factory=default_pixabay_key_slots)
+    pexels_api_key: Optional[str] = None
+    unsplash_access_key: Optional[str] = None
     smithsonian_api_key: Optional[str] = None
     europeana_api_key: Optional[str] = None
     ai_providers: list[StoredAIProviderSlot] = Field(default_factory=default_ai_provider_slots)
     enable_real_photos: bool = True
     ai_clip_verification: bool = True
+    reuse_past_project_media: bool = True
     visual_scoring_mode: Optional[VisualScoringMode] = None
     pacing_sections: PacingSections = Field(default_factory=PacingSections)
 
@@ -282,7 +285,6 @@ class StoredSettings(BaseModel):
         copied = dict(data)
         legacy_key = copied.pop("gemini_api_key", None)
         legacy_model = copied.pop("gemini_model", None)
-        copied.pop("pexels_api_key", None)
         if legacy_key is not None or legacy_model is not None:
             raw_slots = copied.get("ai_providers")
             if raw_slots is None:
@@ -385,6 +387,8 @@ class StoredSettings(BaseModel):
         for val in (
             self.coverr_api_key,
             self.pixabay_api_key,
+            self.pexels_api_key,
+            self.unsplash_access_key,
             self.smithsonian_api_key,
             self.europeana_api_key,
         ):
@@ -407,11 +411,14 @@ class SettingsUpdateRequest(BaseModel):
     coverr_api_key: Optional[str] = None
     pixabay_api_key: Optional[str] = None
     pixabay_key_slots: Optional[list[PixabayKeySlotUpdate]] = None
+    pexels_api_key: Optional[str] = None
+    unsplash_access_key: Optional[str] = None
     smithsonian_api_key: Optional[str] = None
     europeana_api_key: Optional[str] = None
     ai_providers: Optional[list[AIProviderSlotUpdate]] = None
     enable_real_photos: Optional[bool] = None
     ai_clip_verification: Optional[bool] = None
+    reuse_past_project_media: Optional[bool] = None
     visual_scoring_mode: Optional[VisualScoringMode] = None
     pacing_sections: Optional[PacingSections] = None
     # Convenience legacy fields mapped onto gemini_1 slot cleanly.
@@ -442,6 +449,8 @@ class SettingsKeysStatus(BaseModel):
 
     coverr: ApiKeyStatus
     pixabay: ApiKeyStatus
+    pexels: ApiKeyStatus = Field(default_factory=lambda: ApiKeyStatus(configured=False, masked=None))
+    unsplash: ApiKeyStatus = Field(default_factory=lambda: ApiKeyStatus(configured=False, masked=None))
     smithsonian: ApiKeyStatus
     europeana: ApiKeyStatus
     gemini: ApiKeyStatus
@@ -457,6 +466,7 @@ class SettingsResponse(BaseModel):
     ai_providers: list[PublicAIProviderSlot] = Field(default_factory=list)
     enable_real_photos: bool = True
     ai_clip_verification: bool = True
+    reuse_past_project_media: bool = True
     pacing_sections: PacingSections = Field(default_factory=PacingSections)
     gemini_model: str
     gemini_model_override: Optional[str] = None

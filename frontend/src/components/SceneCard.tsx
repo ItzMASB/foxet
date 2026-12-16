@@ -17,6 +17,7 @@ import type { MediaClip, MediaProvider, Scene } from "../types/contract";
 interface SceneCardProps {
   projectId?: string;
   scene: Scene;
+  isFocused?: boolean;
   onSwapAlternate: (sceneId: string, alternate: MediaClip) => void;
   onChangeTrimStart: (sceneId: string, trimStartSec: number) => void;
   onClearNeedsReview: (sceneId: string) => void;
@@ -28,6 +29,7 @@ const PROVIDER_COLORS: Record<MediaProvider, string> = {
   coverr: "bg-teal-500",
   pexels: "bg-emerald-500",
   pixabay: "bg-lime-500",
+  unsplash: "bg-sky-600",
   openverse: "bg-violet-500",
   wikimedia: "bg-sky-500",
   wikipedia: "bg-indigo-500",
@@ -41,6 +43,7 @@ const PROVIDER_LABELS: Record<MediaProvider, string> = {
   coverr: "Videos by Coverr",
   pexels: "Pexels",
   pixabay: "Pixabay",
+  unsplash: "Unsplash",
   openverse: "Openverse",
   wikimedia: "Wikimedia Commons",
   wikipedia: "Wikipedia",
@@ -53,6 +56,7 @@ const PROVIDER_LABELS: Record<MediaProvider, string> = {
 export function SceneCard({
   projectId,
   scene,
+  isFocused = false,
   onSwapAlternate,
   onChangeTrimStart,
   onClearNeedsReview,
@@ -130,7 +134,12 @@ export function SceneCard({
   return (
     <article
       aria-label={`Scene ${scene.index + 1}`}
-      className="glass-card overflow-hidden p-5"
+      data-scene-id={scene.id}
+      className={`glass-card overflow-hidden p-5 transition ${
+        isFocused
+          ? "ring-2 ring-amber-500 ring-offset-2 ring-offset-transparent"
+          : ""
+      }`}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
@@ -145,6 +154,11 @@ export function SceneCard({
           {scene.is_hook && (
             <span className="rounded-lg bg-rose-500/15 px-2 py-0.5 text-[11px] font-semibold text-rose-700 dark:text-rose-300">
               Hook
+            </span>
+          )}
+          {scene.low_confidence && (
+            <span className="rounded-lg bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-800 dark:bg-amber-400/15 dark:text-amber-200">
+              Auto-filled metaphor
             </span>
           )}
           {scene.needs_review && (

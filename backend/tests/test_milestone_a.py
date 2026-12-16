@@ -108,11 +108,11 @@ def test_av_version_pinned_and_pillow_available() -> None:
 def test_settings_migration_test_ai_endpoint_and_diagnostics_scrubbing(
     isolated_config: AppConfig,
 ) -> None:
-    # Seed legacy config.json with top-level pexels_api_key + gemini_api_key + gemini_model.
+    # Seed legacy config.json with optional pexels_api_key + gemini_api_key + gemini_model.
     isolated_config.config_file.write_text(
         json.dumps(
             {
-                "pexels_api_key": "LEGACY_PX_DROP_ME",
+                "pexels_api_key": "OPTIONAL_PX_SAVED_1122",
                 "gemini_api_key": "LEGACY_GEMINI_KEY_4455",
                 "gemini_model": "gemini-4-hydrogen",
                 "pixabay_api_key": "PB_SAVED_KEY_9988",
@@ -122,6 +122,7 @@ def test_settings_migration_test_ai_endpoint_and_diagnostics_scrubbing(
     )
     store = SettingsStore(isolated_config)
     loaded = store.load()
+    assert loaded.pexels_api_key == "OPTIONAL_PX_SAVED_1122"
     g1 = loaded.get_slot("gemini_1")
     assert g1 is not None and g1.api_key == "LEGACY_GEMINI_KEY_4455"
     assert g1.model == "gemini-4-hydrogen"
@@ -171,7 +172,16 @@ def test_settings_migration_test_ai_endpoint_and_diagnostics_scrubbing(
             },
         )
         assert upd.status_code == 200
-        for secret in (raw_coverr, raw_smith, raw_euro, raw_or, raw_groq, raw_g2, "LEGACY_GEMINI_KEY_4455"):
+        for secret in (
+            raw_coverr,
+            raw_smith,
+            raw_euro,
+            raw_or,
+            raw_groq,
+            raw_g2,
+            "OPTIONAL_PX_SAVED_1122",
+            "LEGACY_GEMINI_KEY_4455",
+        ):
             assert secret not in upd.text
 
         # Test live connectivity check on groq (ok=True)
@@ -224,11 +234,13 @@ def test_settings_migration_test_ai_endpoint_and_diagnostics_scrubbing(
             raw_or,
             raw_groq,
             raw_g2,
+            "OPTIONAL_PX_SAVED_1122",
             "LEGACY_GEMINI_KEY_4455",
             "PB_SAVED_KEY_9988",
         ):
             assert secret not in diag.text
         diag_data = diag.json()
+        assert diag_data["settings_summary"]["pexels_configured"] is True
         assert diag_data["settings_summary"]["smithsonian_configured"] is True
         assert diag_data["settings_summary"]["europeana_configured"] is True
         assert diag_data["settings_summary"]["coverr_configured"] is True

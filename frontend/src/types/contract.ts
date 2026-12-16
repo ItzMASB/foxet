@@ -4,17 +4,18 @@ export type HookMode = "punchy_30s" | "normal";
 export type MediaProvider =
   | "coverr"
   | "pixabay"
+  | "pexels"
+  | "unsplash"
   | "openverse"
   | "wikimedia"
   | "wikipedia"
   | "nasa"
   | "smithsonian"
   | "europeana"
-  | "local"
-  | "pexels";
+  | "local";
 export type MediaType = "video" | "image";
 export type PreferredMediaType = "video" | "real_photo";
-export type VisualQuerySource = "gemini" | "fallback";
+export type VisualQuerySource = "gemini" | "fallback" | "user_edited";
 export type StoryEngine = "gemini" | "local_fallback";
 export type VisualScoringMode = "gemini_vision" | "full" | "lite";
 export type ResolutionPreset = "1080p" | "720p" | "360p";
@@ -82,6 +83,8 @@ export interface Scene {
   spoken_line: string;
   words: TimedWord[];
   visual_query: string;
+  metaphor_query?: string | null;
+  broad_query?: string | null;
   fallback_query?: string | null;
   visual_query_source: VisualQuerySource;
   visual_keywords: string[];
@@ -93,6 +96,7 @@ export interface Scene {
   match_score: number | null;
   source_attribution: SourceAttribution | null;
   needs_review: boolean;
+  low_confidence?: boolean;
   review_reason?: string | null;
 }
 
@@ -210,6 +214,8 @@ export interface SettingsResponse {
   keys: {
     coverr: ApiKeyStatus;
     pixabay: ApiKeyStatus;
+    pexels?: ApiKeyStatus;
+    unsplash?: ApiKeyStatus;
     smithsonian: ApiKeyStatus;
     europeana: ApiKeyStatus;
     gemini: ApiKeyStatus;
@@ -218,6 +224,7 @@ export interface SettingsResponse {
   ai_providers?: PublicAIProviderSlot[];
   enable_real_photos?: boolean;
   ai_clip_verification?: boolean;
+  reuse_past_project_media?: boolean;
   pacing_sections?: PacingSections;
   gemini_model: string;
   gemini_model_override: string | null;
@@ -232,6 +239,8 @@ export interface SettingsUpdateRequest {
   coverr_api_key?: string | null;
   pixabay_api_key?: string | null;
   pixabay_key_slots?: PixabayKeySlotUpdate[];
+  pexels_api_key?: string | null;
+  unsplash_access_key?: string | null;
   smithsonian_api_key?: string | null;
   europeana_api_key?: string | null;
   ai_providers?: AIProviderSlotUpdate[];
@@ -240,6 +249,7 @@ export interface SettingsUpdateRequest {
   visual_scoring_mode?: VisualScoringMode | null;
   enable_real_photos?: boolean;
   ai_clip_verification?: boolean;
+  reuse_past_project_media?: boolean;
   pacing_sections?: PacingSections;
 }
 
@@ -420,4 +430,60 @@ export interface SceneUploadClipResponse {
   timeline: Timeline;
   scene: Scene;
   uploaded_clip: MediaClip;
+}
+
+export interface RerollWeakResponse {
+  timeline: Timeline;
+  rerolled_scene_ids: string[];
+  improved_count: number;
+  remaining_weak_count: number;
+  warnings: string[];
+}
+
+export interface SceneBlueprintScene {
+  scene_id: string;
+  scene_index: number;
+  start_sec: number;
+  end_sec: number;
+  duration_sec: number;
+  spoken_line: string;
+  preferred_media_type: PreferredMediaType;
+  primary_query: string;
+  metaphor_query?: string | null;
+  broad_query?: string | null;
+  entity_focus?: string | null;
+  needs_review: boolean;
+  low_confidence: boolean;
+}
+
+export interface SceneBlueprintExportResponse {
+  project_id: string;
+  project_name: string;
+  story_theme?: string | null;
+  paste_prompt: string;
+  scenes: SceneBlueprintScene[];
+}
+
+export interface SceneBlueprintImportScene {
+  scene_id?: string | null;
+  scene_index?: number | null;
+  preferred_media_type?: PreferredMediaType | null;
+  primary_query?: string | null;
+  visual_query?: string | null;
+  metaphor_query?: string | null;
+  broad_query?: string | null;
+  entity_focus?: string | null;
+}
+
+export interface SceneBlueprintImportRequest {
+  story_theme?: string | null;
+  scenes: SceneBlueprintImportScene[];
+  reroll_after_import?: boolean;
+}
+
+export interface SceneBlueprintImportResponse {
+  timeline: Timeline;
+  updated_scene_ids: string[];
+  rerolled_scene_ids: string[];
+  warnings: string[];
 }

@@ -274,6 +274,10 @@ class AppConfig:
         return self.cache_dir / "pixabay"
 
     @property
+    def media_library_file(self) -> Path:
+        return self.data_dir / "media_library.json"
+
+    @property
     def logs_dir(self) -> Path:
         return self.data_dir / "logs"
 

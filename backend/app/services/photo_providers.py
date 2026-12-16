@@ -244,12 +244,23 @@ async def _get_json_with_retry(
     max_attempts: int = 3,
     secrets: tuple[str, ...] = (),
     circuit_breaker: Optional[ProviderCircuitBreaker] = None,
+    extra_headers: Optional[dict[str, str]] = None,
 ) -> dict[str, Any]:
     last_error: Optional[str] = None
     headers = {
         "User-Agent": FOXET_USER_AGENT,
         "Api-User-Agent": FOXET_USER_AGENT,
     }
+    if extra_headers:
+        headers.update(extra_headers)
+
+    async def _do_request(target_client: httpx.AsyncClient) -> httpx.Response:
+        return await target_client.get(
+            url,
+            params=params,
+            headers=headers,
+            follow_redirects=True,
+        )
 
     for attempt in range(max(1, max_attempts)):
         response: Optional[httpx.Response] = None
@@ -257,25 +268,36 @@ async def _get_json_with_retry(
             if circuit_breaker is not None and circuit_breaker.is_paused(provider):
                 raise ProviderPausedError(provider)
             try:
-                response = await client.get(
-                    url,
-                    params=params,
-                    headers=headers,
-                    follow_redirects=True,
-                )
+                response = await _do_request(client)
             except httpx.HTTPError as exc:
-                safe_msg = _redact_secrets(format_exception_message(exc), secrets)
-                if is_dns_or_connect_error(exc):
-                    if circuit_breaker is not None:
-                        circuit_breaker.record_connection_failure(
-                            provider,
-                            f"{provider} network error: {safe_msg}",
-                        )
-                    raise ProviderConnectionError(provider, f"{provider} network error: {safe_msg}") from exc
-                last_error = f"{provider} network error: {safe_msg}"
+                # If a live HTTP transport stalled on IPv6 for Wikimedia/Wikipedia, retry once over IPv4.
+                transport = getattr(client, "_transport", None)
+                if (
+                    provider in ("wikimedia", "wikipedia")
+                    and is_dns_or_connect_error(exc)
+                    and isinstance(transport, httpx.AsyncHTTPTransport)
+                ):
+                    try:
+                        async with create_ipv4_async_client(timeout=20.0, headers=extra_headers) as ipv4_client:
+                            response = await _do_request(ipv4_client)
+                    except httpx.HTTPError as ipv4_exc:
+                        exc = ipv4_exc
+                    else:
+                        exc = None  # type: ignore[assignment]
+
+                if response is None and exc is not None:
+                    safe_msg = _redact_secrets(format_exception_message(exc), secrets)
+                    if is_dns_or_connect_error(exc):
+                        if circuit_breaker is not None:
+                            circuit_breaker.record_connection_failure(
+                                provider,
+                                f"{provider} network error: {safe_msg}",
+                            )
+                        raise ProviderConnectionError(provider, f"{provider} network error: {safe_msg}") from exc
+                    last_error = f"{provider} network error: {safe_msg}"
 
         if response is None:
-            if attempt + 1 < max_attempts:
+            if attempt + 1 < max(1, max_attempts):
                 await sleep_fn(_parse_retry_after(None, attempt))
                 continue
             raise RuntimeError(last_error or f"{provider} network error.")
@@ -869,22 +891,25 @@ async def search_openverse(
     max_attempts: int = 3,
     video_format: VideoFormat = "16:9",
     *,
+    strict_aspect: bool = True,
     allow_artwork: bool = False,
     circuit_breaker: Optional[ProviderCircuitBreaker] = None,
 ) -> list[MediaClip]:
+    params: dict[str, Any] = {
+        "q": query,
+        "license_type": "commercial",
+        "category": "photograph",
+        "size": "large",
+        "page_size": 12,
+    }
+    if strict_aspect:
+        params["aspect_ratio"] = OPENVERSE_ASPECT_RATIOS[video_format]
     payload = await _get_json_with_retry(
         client,
         semaphore,
         "openverse",
         OPENVERSE_API_URL,
-        params={
-            "q": query,
-            "license_type": "commercial",
-            "category": "photograph",
-            "size": "large",
-            "aspect_ratio": OPENVERSE_ASPECT_RATIOS[video_format],
-            "page_size": 12,
-        },
+        params=params,
         sleep_fn=sleep_fn,
         max_attempts=max_attempts,
         circuit_breaker=circuit_breaker,
@@ -1268,3 +1293,222 @@ async def search_europeana(
         circuit_breaker=circuit_breaker,
     )
     return normalize_europeana_results(payload, allow_artwork=allow_artwork)
+
+
+UNSPLASH_API_URL = "https://api.unsplash.com/search/photos"
+
+
+def _unsplash_orientation(video_format: VideoFormat) -> str:
+    if video_format == "9:16":
+        return "portrait"
+    if video_format == "1:1":
+        return "squarish"
+    return "landscape"
+
+
+def _meets_unsplash_hd(width: int, height: int, video_format: VideoFormat) -> bool:
+    if width <= 0 or height <= 0:
+        return False
+    if video_format == "9:16":
+        return width >= 720 and height >= 1280
+    if video_format == "1:1":
+        return width >= 720 and height >= 720
+    return width >= 1280 and height >= 720
+
+
+def normalize_unsplash_results(
+    payload: dict[str, Any],
+    *,
+    video_format: VideoFormat = "16:9",
+    allow_artwork: bool = False,
+) -> list[MediaClip]:
+    """Normalize Unsplash photo search results into commercial-safe HD image MediaClip items."""
+    results = payload.get("results") or []
+    clips: list[MediaClip] = []
+
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        pid = str(item.get("id") or "").strip()
+        if not pid:
+            continue
+        width = int(item.get("width") or 0)
+        height = int(item.get("height") or 0)
+        if not _meets_unsplash_hd(width, height, video_format):
+            continue
+
+        urls = item.get("urls") if isinstance(item.get("urls"), dict) else {}
+        image_url = str(urls.get("full") or urls.get("regular") or "").strip()
+        if not image_url.startswith("http"):
+            continue
+        thumb_url = str(urls.get("small") or urls.get("regular") or image_url).strip() or image_url
+
+        alt_desc = str(item.get("alt_description") or "").strip()
+        desc = str(item.get("description") or "").strip()
+        slug = str(item.get("slug") or "").strip().replace("-", " ")
+        tags = " ".join(
+            str(t.get("title") or "")
+            for t in (item.get("tags") or [])
+            if isinstance(t, dict) and t.get("title")
+        )
+        title = alt_desc or desc or slug or f"Unsplash photo {pid}"
+        if is_non_photo_or_artwork(alt_desc, desc, tags, slug, allow_artwork=allow_artwork):
+            continue
+
+        user = item.get("user") if isinstance(item.get("user"), dict) else {}
+        user_links = user.get("links") if isinstance(user.get("links"), dict) else {}
+        item_links = item.get("links") if isinstance(item.get("links"), dict) else {}
+        creator_name = (
+            str(user.get("name") or user.get("username") or "Unsplash Photographer").strip()
+            or "Unsplash Photographer"
+        )
+        creator_url = str(user_links.get("html") or "").strip() or None
+        source_url = str(item_links.get("html") or f"https://unsplash.com/photos/{pid}").strip()
+
+        clips.append(
+            MediaClip(
+                id=f"unsplash:{pid}",
+                provider="unsplash",
+                provider_id=pid,
+                media_type="image",
+                title=title[:180],
+                image_url=image_url,
+                preview_url=thumb_url,
+                thumbnail_url=thumb_url,
+                width=width,
+                height=height,
+                aspect_ratio=round(width / max(1, height), 4),
+                match_score=0.5,
+                attribution=SourceAttribution(
+                    provider="unsplash",
+                    creator_name=creator_name[:120],
+                    creator_url=creator_url,
+                    source_url=source_url,
+                    license="Unsplash License",
+                ),
+            )
+        )
+    return clips
+
+
+async def search_unsplash(
+    client: httpx.AsyncClient,
+    semaphore: asyncio.Semaphore,
+    access_key: str,
+    query: str,
+    sleep_fn: Callable[[float], Awaitable[None]],
+    max_attempts: int = 3,
+    video_format: VideoFormat = "16:9",
+    *,
+    allow_artwork: bool = False,
+    circuit_breaker: Optional[ProviderCircuitBreaker] = None,
+) -> list[MediaClip]:
+    """Query Unsplash landscape/target-orientation photos when UNSPLASH_ACCESS_KEY is configured."""
+    clean_key = (access_key or "").strip()
+    clean_query = (query or "").strip()
+    if not clean_key or not clean_query:
+        return []
+    payload = await _get_json_with_retry(
+        client,
+        semaphore,
+        "unsplash",
+        UNSPLASH_API_URL,
+        params={
+            "query": clean_query,
+            "orientation": _unsplash_orientation(video_format),
+            "per_page": 12,
+            "content_filter": "high",
+        },
+        sleep_fn=sleep_fn,
+        max_attempts=max_attempts,
+        secrets=(clean_key,),
+        circuit_breaker=circuit_breaker,
+        extra_headers={
+            "Authorization": f"Client-ID {clean_key}",
+            "Accept-Version": "v1",
+        },
+    )
+    return normalize_unsplash_results(
+        payload,
+        video_format=video_format,
+        allow_artwork=allow_artwork,
+    )
+
+
+async def probe_unsplash_live(
+    access_key: str,
+    *,
+    http_client: Optional[httpx.AsyncClient] = None,
+) -> dict[str, Any]:
+    """Run lightweight Unsplash API connectivity probe returning health dict."""
+    import time as _time
+
+    clean_key = (access_key or "").strip()
+    if not clean_key:
+        return {
+            "id": "unsplash",
+            "name": "Unsplash",
+            "status": "not_configured",
+            "configured": False,
+            "enabled": False,
+            "latency_ms": None,
+            "message": "Not configured",
+        }
+    started = _time.perf_counter()
+    owns_client = http_client is None
+    client = http_client or create_ipv4_async_client(timeout=10.0)
+    try:
+        resp = await client.get(
+            UNSPLASH_API_URL,
+            params={"query": "nature", "orientation": "landscape", "per_page": 1},
+            headers={
+                "Authorization": f"Client-ID {clean_key}",
+                "Accept-Version": "v1",
+                "User-Agent": FOXET_USER_AGENT,
+            },
+            follow_redirects=True,
+        )
+        latency_ms = max(0, int(round((_time.perf_counter() - started) * 1000)))
+        if resp.status_code == 200:
+            return {
+                "id": "unsplash",
+                "name": "Unsplash",
+                "status": "green",
+                "configured": True,
+                "enabled": True,
+                "latency_ms": latency_ms,
+                "message": "Connected to Unsplash API cleanly.",
+            }
+        if resp.status_code == 429:
+            return {
+                "id": "unsplash",
+                "name": "Unsplash",
+                "status": "amber",
+                "configured": True,
+                "enabled": True,
+                "latency_ms": latency_ms,
+                "message": "Unsplash rate limit reached (HTTP 429).",
+            }
+        return {
+            "id": "unsplash",
+            "name": "Unsplash",
+            "status": "red",
+            "configured": True,
+            "enabled": True,
+            "latency_ms": latency_ms,
+            "message": f"Unsplash returned HTTP {resp.status_code}.",
+        }
+    except Exception as exc:
+        latency_ms = max(0, int(round((_time.perf_counter() - started) * 1000)))
+        return {
+            "id": "unsplash",
+            "name": "Unsplash",
+            "status": "red",
+            "configured": True,
+            "enabled": True,
+            "latency_ms": latency_ms,
+            "message": format_exception_message(exc).replace(clean_key, "***"),
+        }
+    finally:
+        if owns_client:
+            await client.aclose()

@@ -12,6 +12,7 @@ from app.models.jobs import JobState
 from app.models.timeline import (
     MediaClip,
     MediaProvider,
+    PreferredMediaType,
     Scene,
     Timeline,
     VideoFormat,
@@ -113,12 +114,15 @@ class DiagnosticsSettingsSummary(BaseModel):
 
     coverr_configured: bool
     pixabay_configured: bool
+    pexels_configured: bool = False
+    unsplash_configured: bool = False
     smithsonian_configured: bool
     europeana_configured: bool
     gemini_configured: bool
     ai_providers_configured: int
     enable_real_photos: bool
     ai_clip_verification: bool
+    reuse_past_project_media: bool = True
     gemini_model: str
     visual_scoring_mode: VisualScoringMode
 
@@ -205,3 +209,83 @@ class SceneUploadClipResponse(BaseModel):
     timeline: Timeline
     scene: Scene
     uploaded_clip: MediaClip
+
+
+class RerollWeakResponse(BaseModel):
+    """Response returned after regenerating queries and media only for flagged/weak scenes."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    timeline: Timeline
+    rerolled_scene_ids: list[str] = Field(default_factory=list)
+    improved_count: int = Field(default=0, ge=0)
+    remaining_weak_count: int = Field(default=0, ge=0)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class SceneBlueprintScene(BaseModel):
+    """Compact blueprint representation of one paced scene."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    scene_id: str
+    scene_index: int = Field(..., ge=0)
+    start_sec: float
+    end_sec: float
+    duration_sec: float
+    spoken_line: str
+    preferred_media_type: PreferredMediaType = "video"
+    primary_query: str = Field(..., min_length=1)
+    metaphor_query: Optional[str] = None
+    broad_query: Optional[str] = None
+    entity_focus: Optional[str] = None
+    needs_review: bool = False
+    low_confidence: bool = False
+
+
+class SceneBlueprintExportResponse(BaseModel):
+    """Exported scene blueprint JSON with pasteable prompt for Gemini / external refinement."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    project_id: str
+    project_name: str
+    story_theme: Optional[str] = None
+    paste_prompt: str
+    scenes: list[SceneBlueprintScene] = Field(default_factory=list)
+
+
+class SceneBlueprintImportScene(BaseModel):
+    """Single scene update entry imported back into a project."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    scene_id: Optional[str] = None
+    scene_index: Optional[int] = None
+    preferred_media_type: Optional[PreferredMediaType] = None
+    primary_query: Optional[str] = None
+    visual_query: Optional[str] = None
+    metaphor_query: Optional[str] = None
+    broad_query: Optional[str] = None
+    entity_focus: Optional[str] = None
+
+
+class SceneBlueprintImportRequest(BaseModel):
+    """Import payload from edited Scene Blueprint JSON."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    story_theme: Optional[str] = None
+    scenes: list[SceneBlueprintImportScene] = Field(..., min_length=1)
+    reroll_after_import: bool = True
+
+
+class SceneBlueprintImportResponse(BaseModel):
+    """Result after importing a Scene Blueprint into timeline.json."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    timeline: Timeline
+    updated_scene_ids: list[str] = Field(default_factory=list)
+    rerolled_scene_ids: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)

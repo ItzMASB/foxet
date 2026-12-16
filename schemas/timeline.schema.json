@@ -93,14 +93,15 @@
           "enum": [
             "coverr",
             "pixabay",
+            "pexels",
+            "unsplash",
             "openverse",
             "wikimedia",
             "wikipedia",
             "nasa",
             "smithsonian",
             "europeana",
-            "local",
-            "pexels"
+            "local"
           ],
           "title": "Provider",
           "type": "string"
@@ -346,7 +347,8 @@
         "visual_query_source": {
           "enum": [
             "gemini",
-            "fallback"
+            "fallback",
+            "user_edited"
           ],
           "title": "Visual Query Source",
           "type": "string"
@@ -383,6 +385,30 @@
           ],
           "default": null,
           "title": "Entity Focus"
+        },
+        "metaphor_query": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Metaphor Query"
+        },
+        "broad_query": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Broad Query"
         },
         "fallback_query": {
           "anyOf": [
@@ -444,6 +470,11 @@
           "title": "Needs Review",
           "type": "boolean"
         },
+        "low_confidence": {
+          "default": false,
+          "title": "Low Confidence",
+          "type": "boolean"
+        },
         "review_reason": {
           "anyOf": [
             {
@@ -478,14 +509,15 @@
           "enum": [
             "coverr",
             "pixabay",
+            "pexels",
+            "unsplash",
             "openverse",
             "wikimedia",
             "wikipedia",
             "nasa",
             "smithsonian",
             "europeana",
-            "local",
-            "pexels"
+            "local"
           ],
           "title": "Provider",
           "type": "string"
@@ -630,14 +662,15 @@
             "enum": [
               "coverr",
               "pixabay",
+              "pexels",
+              "unsplash",
               "openverse",
               "wikimedia",
               "wikipedia",
               "nasa",
               "smithsonian",
               "europeana",
-              "local",
-              "pexels"
+              "local"
             ],
             "type": "string"
           },

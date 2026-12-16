@@ -90,6 +90,10 @@ async def build_sanitized_diagnostics(
     settings_summary = DiagnosticsSettingsSummary(
         coverr_configured=bool(stored.coverr_api_key and stored.coverr_api_key.strip()),
         pixabay_configured=pixabay_configured,
+        pexels_configured=bool(stored.pexels_api_key and stored.pexels_api_key.strip()),
+        unsplash_configured=bool(
+            stored.unsplash_access_key and stored.unsplash_access_key.strip()
+        ),
         smithsonian_configured=bool(
             stored.smithsonian_api_key and stored.smithsonian_api_key.strip()
         ),
@@ -98,6 +102,7 @@ async def build_sanitized_diagnostics(
         ai_providers_configured=configured_ai_slots,
         enable_real_photos=stored.enable_real_photos,
         ai_clip_verification=stored.ai_clip_verification,
+        reuse_past_project_media=stored.reuse_past_project_media,
         gemini_model=effective_gemini,
         visual_scoring_mode=effective_visual,  # type: ignore[arg-type]
     )
@@ -152,12 +157,15 @@ async def build_sanitized_diagnostics(
         "Settings (keys redacted):",
         f"  Coverr configured: {settings_summary.coverr_configured}",
         f"  Pixabay configured: {settings_summary.pixabay_configured}",
+        f"  Pexels configured: {settings_summary.pexels_configured}",
+        f"  Unsplash configured: {settings_summary.unsplash_configured}",
         f"  Smithsonian configured: {settings_summary.smithsonian_configured}",
         f"  Europeana configured: {settings_summary.europeana_configured}",
         f"  Gemini configured: {settings_summary.gemini_configured}",
         f"  Active AI slots configured: {settings_summary.ai_providers_configured}",
         f"  Real photos enabled: {settings_summary.enable_real_photos}",
         f"  AI clip verification: {settings_summary.ai_clip_verification}",
+        f"  Reuse past project media: {settings_summary.reuse_past_project_media}",
         f"  Gemini model: {settings_summary.gemini_model}",
         f"  Visual scoring mode: {settings_summary.visual_scoring_mode}",
         "",

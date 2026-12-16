@@ -204,6 +204,8 @@ def write_credits_txt(
     ]
 
     coverr_used = False
+    pexels_used = False
+    unsplash_used = False
     for scene, clip_name in zip(timeline.scenes, clip_filenames):
         header = (
             f"[{clip_name}] {scene.id} "
@@ -225,6 +227,10 @@ def write_credits_txt(
         else:
             if resolved_clip.provider == "coverr":
                 coverr_used = True
+            elif resolved_clip.provider == "pexels":
+                pexels_used = True
+            elif resolved_clip.provider == "unsplash":
+                unsplash_used = True
             lines.append(f"  Media ID: {resolved_clip.id} ({resolved_clip.media_type})")
             lines.append(f"  Creator:  {resolved_attr.creator_name}")
             lines.append(f"  Provider: {resolved_attr.provider}")
@@ -232,14 +238,15 @@ def write_credits_txt(
             lines.append(f"  Source:   {resolved_attr.source_url}")
         lines.append("")
 
+    footer_notes: list[str] = []
     if coverr_used:
-        lines.extend(
-            [
-                "-" * 72,
-                "Videos by Coverr (coverr.co)",
-                "",
-            ]
-        )
+        footer_notes.append("Videos by Coverr (coverr.co)")
+    if pexels_used:
+        footer_notes.append("Photos and Videos by Pexels (pexels.com)")
+    if unsplash_used:
+        footer_notes.append("Photos by Unsplash (unsplash.com)")
+    if footer_notes:
+        lines.extend(["-" * 72, *footer_notes, ""])
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text("\n".join(lines), encoding="utf-8")

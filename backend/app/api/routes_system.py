@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from datetime import datetime, timezone
 from typing import Literal, Optional
@@ -25,7 +26,8 @@ from app.services.diagnostics import (
     scrub_secrets,
 )
 from app.services.http_client import create_ipv4_async_client, format_exception_message
-from app.services.photo_providers import WIKIPEDIA_REST_SUMMARY_URL
+from app.services.pexels_provider import probe_pexels_live
+from app.services.photo_providers import WIKIPEDIA_REST_SUMMARY_URL, probe_unsplash_live
 from app.services.pixabay_provider import test_pixabay_slot
 
 router = APIRouter(tags=["system"])
@@ -85,7 +87,8 @@ async def _probe_coverr_live(api_key: str, *, stored_settings, http_client: Opti
             COVERR_VIDEOS_URL,
             params={"query": "nature", "urls": "true", "page_size": 1},
             headers={
-                "x-api-key": api_key,
+                "x-api-key": api_key.strip(),
+                "Accept": "application/json",
                 "User-Agent": FOXET_USER_AGENT,
                 "Api-User-Agent": FOXET_USER_AGENT,
             },
@@ -111,6 +114,16 @@ async def _probe_coverr_live(api_key: str, *, stored_settings, http_client: Opti
                 enabled=True,
                 latency_ms=latency_ms,
                 message="Coverr hourly rate limit reached (HTTP 429).",
+            )
+        if resp.status_code in (401, 403):
+            return ProviderHealthItem(
+                id="coverr",
+                name="Coverr",
+                status="red",
+                configured=True,
+                enabled=True,
+                latency_ms=latency_ms,
+                message=f"Coverr rejected API key (HTTP {resp.status_code}).",
             )
         return ProviderHealthItem(
             id="coverr",
@@ -191,7 +204,7 @@ async def get_providers_health(
     request: Request,
     live: bool = Query(default=False),
 ) -> ProvidersHealthResponse:
-    """Return provider health pills for Gemini, Pixabay, Coverr, and Wikipedia."""
+    """Return provider health pills for Gemini, Pixabay, Pexels, Coverr, Unsplash, and Wikipedia."""
     stored = request.app.state.settings_store.load()
     llm_router = request.app.state.llm_router
 
@@ -204,6 +217,8 @@ async def get_providers_health(
     any_pix_with_key = [s for s in pix_slots if (s.api_key or "").strip()]
 
     coverr_key = (stored.coverr_api_key or "").strip()
+    pexels_key = (stored.pexels_api_key or os.getenv("PEXELS_API_KEY") or "").strip()
+    unsplash_key = (stored.unsplash_access_key or os.getenv("UNSPLASH_ACCESS_KEY") or "").strip()
 
     if not live:
         providers = [
@@ -232,12 +247,28 @@ async def get_providers_health(
                 ),
             ),
             ProviderHealthItem(
+                id="pexels",
+                name="Pexels",
+                status="amber" if pexels_key else "not_configured",
+                configured=bool(pexels_key),
+                enabled=bool(pexels_key),
+                message="Key saved — click Test All Providers to verify" if pexels_key else "Not configured (optional)",
+            ),
+            ProviderHealthItem(
                 id="coverr",
                 name="Coverr",
                 status="amber" if coverr_key else "not_configured",
                 configured=bool(coverr_key),
                 enabled=bool(coverr_key),
                 message="Key saved — click Test All Providers to verify" if coverr_key else "Not configured",
+            ),
+            ProviderHealthItem(
+                id="unsplash",
+                name="Unsplash",
+                status="amber" if unsplash_key else "not_configured",
+                configured=bool(unsplash_key),
+                enabled=bool(unsplash_key),
+                message="Key saved — click Test All Providers to verify" if unsplash_key else "Not configured (optional)",
             ),
             ProviderHealthItem(
                 id="wikipedia",
@@ -378,14 +409,37 @@ async def get_providers_health(
             http_client=probe_client,
         )
 
-    gemini_item, pixabay_item, coverr_item, wiki_item = await asyncio.gather(
+    async def _check_pexels() -> ProviderHealthItem:
+        return await probe_pexels_live(
+            pexels_key,
+            stored_settings=stored,
+            http_client=probe_client,
+        )
+
+    async def _check_unsplash() -> ProviderHealthItem:
+        raw_item = await probe_unsplash_live(
+            unsplash_key,
+            http_client=probe_client,
+        )
+        return ProviderHealthItem(**raw_item)
+
+    gemini_item, pixabay_item, coverr_item, wiki_item, pexels_item, unsplash_item = await asyncio.gather(
         _check_gemini(),
         _check_pixabay(),
         _check_coverr(),
         _probe_wikipedia_live(http_client=probe_client),
+        _check_pexels(),
+        _check_unsplash(),
     )
     return ProvidersHealthResponse(
         checked_at=datetime.now(timezone.utc),
         live=True,
-        providers=[gemini_item, pixabay_item, coverr_item, wiki_item],
+        providers=[
+            gemini_item,
+            pixabay_item,
+            pexels_item,
+            coverr_item,
+            unsplash_item,
+            wiki_item,
+        ],
     )

@@ -256,6 +256,96 @@ def _parse_rate_limit_reset(
     return None
 
 
+PIXABAY_PHOTO_SEARCH_URL = "https://pixabay.com/api/"
+
+
+def _pixabay_photo_orientation(video_format: str) -> str:
+    if video_format == "9:16":
+        return "vertical"
+    if video_format == "1:1":
+        return "all"
+    return "horizontal"
+
+
+def _meets_pixabay_photo_hd(width: int, height: int, video_format: str) -> bool:
+    if width <= 0 or height <= 0:
+        return False
+    if video_format == "9:16":
+        return width >= 720 and height >= 1280
+    if video_format == "1:1":
+        return width >= 720 and height >= 720
+    return width >= 1280 and height >= 720
+
+
+def normalize_pixabay_photos(
+    payload: dict[str, Any],
+    *,
+    target_format: str = "16:9",
+    allow_artwork: bool = False,
+) -> list[Any]:
+    """Normalize Pixabay photo search JSON into HD commercial-safe image MediaClip items."""
+    from app.models.timeline import MediaClip, SourceAttribution
+    from app.services.photo_providers import is_non_photo_or_artwork
+
+    clips: list[MediaClip] = []
+    for item in payload.get("hits") or []:
+        if not isinstance(item, dict):
+            continue
+        pid = str(item.get("id") or "").strip()
+        if not pid:
+            continue
+        tags = str(item.get("tags") or "").strip()
+        if is_non_photo_or_artwork(tags, allow_artwork=allow_artwork):
+            continue
+        width = int(item.get("imageWidth") or item.get("webformatWidth") or 0)
+        height = int(item.get("imageHeight") or item.get("webformatHeight") or 0)
+        if not _meets_pixabay_photo_hd(width, height, target_format):
+            continue
+
+        image_url = str(
+            item.get("largeImageURL") or item.get("fullHDURL") or item.get("imageURL") or ""
+        ).strip()
+        if not image_url.startswith("http"):
+            continue
+        thumb_url = str(
+            item.get("webformatURL") or item.get("previewURL") or image_url
+        ).strip() or image_url
+        creator_name = str(item.get("user") or "Pixabay Contributor").strip() or "Pixabay Contributor"
+        user_id = str(item.get("user_id") or "").strip()
+        creator_url = (
+            f"https://pixabay.com/users/{creator_name}-{user_id}/"
+            if creator_name and user_id
+            else None
+        )
+        source_url = str(item.get("pageURL") or f"https://pixabay.com/photos/{pid}/").strip()
+        clean_title = tags or f"Pixabay photo {pid}"
+
+        clips.append(
+            MediaClip(
+                id=f"pixabay:photo_{pid}",
+                provider="pixabay",
+                provider_id=f"photo_{pid}",
+                media_type="image",
+                title=clean_title,
+                image_url=image_url,
+                preview_url=thumb_url,
+                thumbnail_url=thumb_url,
+                width=width,
+                height=height,
+                aspect_ratio=round(width / max(1, height), 4),
+                match_score=0.5,
+                attribution=SourceAttribution(
+                    provider="pixabay",
+                    creator_name=creator_name[:120],
+                    creator_url=creator_url,
+                    source_url=source_url,
+                    license="Pixabay Content License",
+                ),
+            )
+        )
+    return clips
+
+
 async def fetch_pixabay_payload_with_failover(
     *,
     client: httpx.AsyncClient,
@@ -264,6 +354,8 @@ async def fetch_pixabay_payload_with_failover(
     cooled_slot_ids: set[str],
     query: str,
     sleep_fn: Callable[[float], Awaitable[None]],
+    media_type: str = "video",
+    video_format: str = "16:9",
     max_attempts: int = 3,
     disk_cache: Optional[PixabayDiskCache] = None,
     circuit_breaker: Optional[ProviderCircuitBreaker] = None,
@@ -277,9 +369,10 @@ async def fetch_pixabay_payload_with_failover(
     max_reset_wait_sec: float = 65.0,
     max_rate_limit_waits: int = 2,
 ) -> Optional[dict[str, Any]]:
-    """Fetch Pixabay search JSON using 24h cache, slot failover, and window reset recovery."""
+    """Fetch Pixabay search JSON (video or photo) using 24h cache, slot failover, and window reset recovery."""
+    cache_kind = f"photo:{video_format}" if media_type == "photo" else "video"
     if disk_cache is not None:
-        cached = disk_cache.get(query, media_type="video")
+        cached = disk_cache.get(query, media_type=cache_kind)
         if cached is not None:
             return cached
 
@@ -385,6 +478,26 @@ async def fetch_pixabay_payload_with_failover(
                 for other in candidate_slots
             )
 
+            endpoint_url = PIXABAY_PHOTO_SEARCH_URL if media_type == "photo" else PIXABAY_SEARCH_URL
+            query_params: dict[str, Any]
+            if media_type == "photo":
+                query_params = {
+                    "key": api_key,
+                    "q": query,
+                    "per_page": 12,
+                    "image_type": "photo",
+                    "orientation": _pixabay_photo_orientation(video_format),
+                    "safesearch": "true",
+                }
+            else:
+                query_params = {
+                    "key": api_key,
+                    "q": query,
+                    "per_page": 12,
+                    "video_type": "film",
+                    "safesearch": "true",
+                }
+
             for attempt in range(attempts):
                 response: Optional[httpx.Response] = None
                 async with semaphore:
@@ -394,14 +507,8 @@ async def fetch_pixabay_payload_with_failover(
                         break
                     try:
                         response = await client.get(
-                            PIXABAY_SEARCH_URL,
-                            params={
-                                "key": api_key,
-                                "q": query,
-                                "per_page": 12,
-                                "video_type": "film",
-                                "safesearch": "true",
-                            },
+                            endpoint_url,
+                            params=query_params,
                             headers={"User-Agent": FOXET_USER_AGENT},
                             follow_redirects=True,
                         )
@@ -429,7 +536,7 @@ async def fetch_pixabay_payload_with_failover(
                 if response.status_code == 200:
                     payload = response.json()
                     if isinstance(payload, dict) and disk_cache is not None:
-                        disk_cache.put(query, payload, media_type="video")
+                        disk_cache.put(query, payload, media_type=cache_kind)
                     if _rate_limit_exhausted(response):
                         reset_sec = (
                             _parse_rate_limit_reset(response, max_wait_sec=max_reset_wait_sec)

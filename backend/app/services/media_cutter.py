@@ -65,6 +65,7 @@ class ClipRenderOutcome:
     encoder_used: str
     warnings: list[str]
     used_clip: Optional[MediaClip] = None
+    downloaded_path: Optional[Path] = None
 
 
 def target_dimensions(video_format: VideoFormat, preset: ResolutionPreset) -> tuple[int, int]:
@@ -133,6 +134,9 @@ def preprocess_image_to_rgb_png(
 _LOCAL_MEDIA_PATH_RE = re.compile(
     r"^/api/projects/(?P<project_id>[A-Za-z0-9][A-Za-z0-9._-]{0,127})/media/(?P<filename>[A-Za-z0-9][A-Za-z0-9._-]{0,160})$"
 )
+_LIBRARY_MEDIA_PATH_RE = re.compile(
+    r"^/api/library/media/(?P<entry_id>[A-Za-z0-9][A-Za-z0-9._-]{0,127})$"
+)
 
 
 async def download_asset(
@@ -142,22 +146,17 @@ async def download_asset(
     http_client: Optional[httpx.AsyncClient] = None,
     projects_dir: Optional[Path] = None,
 ) -> Path:
-    """Download a winning media asset via http(s) or copy a local file:// or project-local clip."""
+    """Download a winning media asset via http(s) or copy a local file://, project-local, or library clip."""
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     parsed = urlparse(url)
 
+    is_local_or_loopback = not parsed.scheme or (
+        parsed.scheme in {"http", "https"}
+        and (parsed.hostname or "").lower() in {"127.0.0.1", "localhost"}
+    )
+
     local_match = _LOCAL_MEDIA_PATH_RE.fullmatch(parsed.path or "")
-    if (
-        (
-            not parsed.scheme
-            or (
-                parsed.scheme in {"http", "https"}
-                and (parsed.hostname or "").lower() in {"127.0.0.1", "localhost"}
-            )
-        )
-        and local_match
-        and projects_dir is not None
-    ):
+    if is_local_or_loopback and local_match and projects_dir is not None:
         proj_id = local_match.group("project_id")
         filename = local_match.group("filename")
         candidate = (projects_dir / proj_id / "media" / filename).resolve()
@@ -165,6 +164,28 @@ async def download_asset(
         if not candidate.is_relative_to(proj_media_root) or not candidate.is_file():
             raise FileNotFoundError(f"Local uploaded project clip not found: {url}")
         await asyncio.to_thread(shutil.copyfile, candidate, dest_path)
+        return dest_path
+
+    lib_match = _LIBRARY_MEDIA_PATH_RE.fullmatch(parsed.path or "")
+    if is_local_or_loopback and lib_match and projects_dir is not None:
+        import json as _json
+
+        entry_id = lib_match.group("entry_id")
+        data_root = projects_dir.parent.resolve()
+        lib_file = data_root / "media_library.json"
+        if not lib_file.is_file():
+            raise FileNotFoundError(f"Local library index missing for {url}")
+        index_data = _json.loads(lib_file.read_text(encoding="utf-8"))
+        matched_path: Optional[Path] = None
+        for item in index_data.get("entries") or []:
+            if isinstance(item, dict) and item.get("entry_id") == entry_id:
+                raw_fp = str(item.get("file_path") or "").strip()
+                if raw_fp:
+                    matched_path = Path(raw_fp).resolve()
+                break
+        if matched_path is None or not matched_path.is_relative_to(data_root) or not matched_path.is_file():
+            raise FileNotFoundError(f"Local library media asset not found: {url}")
+        await asyncio.to_thread(shutil.copyfile, matched_path, dest_path)
         return dest_path
 
     if parsed.scheme == "file":
@@ -624,6 +645,7 @@ async def render_scene_clip(
                         encoder_used=encoder,
                         warnings=warnings,
                         used_clip=clip,
+                        downloaded_path=raw_download_path,
                     )
                 except ExportCancelledError:
                     raise

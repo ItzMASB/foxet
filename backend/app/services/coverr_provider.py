@@ -210,6 +210,7 @@ async def search_coverr(
     }
     headers = {
         "x-api-key": api_key.strip(),
+        "Accept": "application/json",
         "User-Agent": FOXET_USER_AGENT,
     }
 
@@ -275,6 +276,7 @@ async def fetch_coverr_fresh_download_url(
     url = f"{COVERR_VIDEOS_URL}/{clean_id}"
     headers = {
         "x-api-key": clean_key,
+        "Accept": "application/json",
         "User-Agent": FOXET_USER_AGENT,
     }
     params = {"urls": "true"}
@@ -286,6 +288,8 @@ async def fetch_coverr_fresh_download_url(
             headers=headers,
             follow_redirects=True,
         )
+        if response.status_code in (401, 403):
+            raise CoverrAuthError(response.status_code)
         response.raise_for_status()
         payload = response.json()
         if not isinstance(payload, dict):

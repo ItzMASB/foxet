@@ -237,8 +237,10 @@ def compute_lite_match_score(
     else:
         duration_score = max(0.15, clip.duration_sec / max(scene_duration, 0.1))
 
-    # Separate strong query terms, broad spoken/keyword terms, and global story_theme terms.
-    primary_query_tokens = _tokens(f"{plan.visual_query} {plan.entity_focus or ''}")
+    # Separate strong literal/metaphor query terms, broad spoken/keyword terms, and global story_theme terms.
+    primary_query_tokens = _tokens(
+        f"{plan.visual_query} {getattr(plan, 'metaphor_query', '') or ''} {plan.entity_focus or ''}"
+    )
     context_tokens = _tokens(" ".join([*plan.visual_keywords, spoken_line]))
     theme_tokens = _tokens(story_theme or "")
     searchable_text = _clip_searchable_text(clip)
@@ -290,7 +292,7 @@ def compute_lite_match_score(
 
     # Extra off-theme penalty if clip carries obvious misleading stock words absent from spoken line & theme.
     clip_text_lower = searchable_text.lower()
-    expected_text_lower = f"{plan.visual_query} {story_theme or ''} {spoken_line}".lower()
+    expected_text_lower = f"{plan.visual_query} {getattr(plan, 'metaphor_query', '') or ''} {story_theme or ''} {spoken_line}".lower()
     if _OFF_THEME_MISMATCH_RE.search(clip_text_lower) and not _OFF_THEME_MISMATCH_RE.search(expected_text_lower):
         topic_relevance = 0.0
 
@@ -346,6 +348,61 @@ def compute_lite_match_score(
             base += 0.05
 
     return round(min(1.0, max(0.0, base)), 4)
+
+
+def clip_has_theme_or_query_overlap(
+    clip: MediaClip,
+    *,
+    plan: SceneVisualPlan,
+    spoken_line: str,
+    story_theme: Optional[str] = None,
+    require_query_overlap: bool = False,
+) -> bool:
+    """Verify a clip shares concrete topic or domain overlap and trips zero off-theme/artwork gates."""
+    searchable_text = _clip_searchable_text(clip)
+    clip_text_lower = searchable_text.lower()
+    metaphor_q = getattr(plan, "metaphor_query", "") or ""
+    expected_text_lower = f"{plan.visual_query} {metaphor_q} {story_theme or ''} {spoken_line}".lower()
+
+    allow_artwork = scene_requests_artwork(spoken_line, story_theme, plan.visual_query)
+    if not allow_artwork and is_non_photo_or_artwork(searchable_text, allow_artwork=False):
+        return False
+    if _OFF_THEME_MISMATCH_RE.search(clip_text_lower) and not _OFF_THEME_MISMATCH_RE.search(expected_text_lower):
+        return False
+    if (
+        _ELECTRICITY_SCENE_RE.search(expected_text_lower)
+        and not _WATER_EXPLICIT_RE.search(spoken_line.lower())
+        and _WATER_CLIP_RE.search(clip_text_lower)
+    ):
+        return False
+    if (
+        not allow_artwork
+        and _ABSTRACT_PAINT_FLUID_RE.search(clip_text_lower)
+        and not _ABSTRACT_PAINT_FLUID_RE.search(expected_text_lower)
+    ):
+        return False
+    if (
+        _CHECKOUT_UI_CLIP_RE.search(clip_text_lower)
+        and not _PAYMENT_CONTEXT_RE.search(expected_text_lower)
+    ):
+        return False
+
+    clip_tokens = {tok for tok in _tokens(searchable_text) if tok not in GENERIC_VAGUE_WORDS}
+    if not clip_tokens:
+        return False
+
+    query_tokens = {
+        tok
+        for tok in _tokens(
+            f"{plan.visual_query} {metaphor_q} {plan.entity_focus or ''} {' '.join(plan.visual_keywords)} {spoken_line}"
+        )
+        if tok not in GENERIC_VAGUE_WORDS
+    }
+    if require_query_overlap:
+        return bool(clip_tokens & query_tokens)
+
+    theme_tokens = {tok for tok in _tokens(story_theme or "") if tok not in GENERIC_VAGUE_WORDS}
+    return bool(clip_tokens & (query_tokens | theme_tokens))
 
 
 def _detect_image_mime(raw_bytes: bytes, url: str) -> str:

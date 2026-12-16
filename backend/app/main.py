@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import logging
 import os
 import sys
@@ -37,6 +38,7 @@ from app.services.logging_setup import (
     configure_rotating_logging,
     detach_rotating_log_handler,
 )
+from app.services.media_library import MediaLibraryService
 from app.services.media_search import MediaSearchService
 from app.services.pipeline import JobManager
 from app.services.story import StoryService
@@ -76,6 +78,7 @@ def create_app(
     transcriber: Optional[FasterWhisperTranscriber] = None,
     story_service: Optional[StoryService] = None,
     media_search_service: Optional[MediaSearchService] = None,
+    media_library: Optional[MediaLibraryService] = None,
     export_manager: Optional[ExportManager] = None,
     llm_router: Optional[LLMRouter] = None,
     frontend_dist_dir: Optional[Path] = None,
@@ -89,19 +92,27 @@ def create_app(
 
     settings_store = SettingsStore(resolved_config)
     project_store = ProjectStore(resolved_config)
+    resolved_library = media_library or MediaLibraryService(resolved_config)
     resolved_router = llm_router or LLMRouter(resolved_config)
 
     resolved_transcriber = transcriber or FasterWhisperTranscriber(resolved_config)
     resolved_story = story_service or StoryService(resolved_config, llm_router=resolved_router)
-    resolved_media = media_search_service or MediaSearchService(
-        visual_judge=VisualJudge(local_vlm_url=resolved_config.local_vlm_url),
-        default_visual_scoring_mode=resolved_config.visual_scoring_mode,  # type: ignore[arg-type]
-        cache_dir=resolved_config.pixabay_cache_dir,
-    )
+    if media_search_service is not None:
+        resolved_media = media_search_service
+        if getattr(resolved_media, "_media_library", None) is None:
+            resolved_media._media_library = resolved_library
+    else:
+        resolved_media = MediaSearchService(
+            visual_judge=VisualJudge(local_vlm_url=resolved_config.local_vlm_url),
+            default_visual_scoring_mode=resolved_config.visual_scoring_mode,  # type: ignore[arg-type]
+            cache_dir=resolved_config.pixabay_cache_dir,
+            media_library=resolved_library,
+        )
     resolved_export_manager = export_manager or ExportManager(
         config=resolved_config,
         project_store=project_store,
         settings_store=settings_store,
+        media_library=resolved_library,
     )
 
     job_router = getattr(resolved_story, "_llm_router", None) or resolved_router
@@ -114,11 +125,16 @@ def create_app(
         story_service=resolved_story,
         media_search_service=resolved_media,
         llm_router=job_router,
+        media_library=resolved_library,
     )
 
     @asynccontextmanager
     async def lifespan(_app_instance: FastAPI):
         resolved_config.ensure_directories()
+        try:
+            await asyncio.to_thread(resolved_library.sync_from_projects)
+        except Exception as exc:
+            logger.debug("Media library startup sync skipped: %s", exc)
         log_handler = configure_rotating_logging(resolved_config, settings_store)
         logger.info(
             "Foxet backend v%s starting on %s:%s",
@@ -163,6 +179,7 @@ def create_app(
     app.state.config = resolved_config
     app.state.settings_store = settings_store
     app.state.project_store = project_store
+    app.state.media_library = resolved_library
     app.state.llm_router = getattr(resolved_story, "_llm_router", resolved_router)
     app.state.media_search_service = resolved_media
     app.state.job_manager = job_manager

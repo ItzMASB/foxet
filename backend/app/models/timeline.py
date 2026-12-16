@@ -15,6 +15,8 @@ HookMode = Literal["punchy_30s", "normal"]
 MediaProvider = Literal[
     "coverr",
     "pixabay",
+    "pexels",
+    "unsplash",
     "openverse",
     "wikimedia",
     "wikipedia",
@@ -22,11 +24,10 @@ MediaProvider = Literal[
     "smithsonian",
     "europeana",
     "local",
-    "pexels",
 ]
 MediaType = Literal["video", "image"]
 PreferredMediaType = Literal["video", "real_photo"]
-VisualQuerySource = Literal["gemini", "fallback"]
+VisualQuerySource = Literal["gemini", "fallback", "user_edited"]
 StoryEngine = Literal["gemini", "local_fallback"]
 VisualScoringMode = Literal["gemini_vision", "full", "lite"]
 
@@ -138,12 +139,15 @@ class Scene(BaseModel):
     preferred_media_type: PreferredMediaType = "video"
     prefers_real_photo: bool = False
     entity_focus: Optional[str] = None
+    metaphor_query: Optional[str] = None
+    broad_query: Optional[str] = None
     fallback_query: Optional[str] = None
     selected_clip: Optional[MediaClip] = None
     alternates: list[MediaClip] = Field(default_factory=list)
     match_score: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     source_attribution: Optional[SourceAttribution] = None
     needs_review: bool = False
+    low_confidence: bool = False
     review_reason: Optional[str] = None
 
     @model_validator(mode="before")
@@ -158,6 +162,13 @@ class Scene(BaseModel):
             copied["preferred_media_type"] = "real_photo" if copied["prefers_real_photo"] else "video"
         elif has_pref_type and not has_real_flag:
             copied["prefers_real_photo"] = copied["preferred_media_type"] == "real_photo"
+
+        broad_val = copied.get("broad_query")
+        fallback_val = copied.get("fallback_query")
+        if (not fallback_val or (isinstance(fallback_val, str) and not fallback_val.strip())) and isinstance(broad_val, str) and broad_val.strip():
+            copied["fallback_query"] = broad_val.strip()
+        elif (not broad_val or (isinstance(broad_val, str) and not broad_val.strip())) and isinstance(fallback_val, str) and fallback_val.strip():
+            copied["broad_query"] = fallback_val.strip()
         return copied
 
     @model_validator(mode="after")

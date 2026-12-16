@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import re
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,6 +20,11 @@ from app.models.projects import (
     ProjectListResponse,
     ProjectRenameRequest,
     ProjectSummary,
+    RerollWeakResponse,
+    SceneBlueprintExportResponse,
+    SceneBlueprintImportRequest,
+    SceneBlueprintImportResponse,
+    SceneBlueprintScene,
     SceneCustomSearchRequest,
     SceneCustomSearchResponse,
     SceneUploadClipResponse,
@@ -33,6 +39,8 @@ from app.services.ffmpeg_probe import (
     build_subprocess_kwargs,
     resolve_ffmpeg_binaries,
 )
+from app.services.pacing import PacedScene
+from app.services.story import SceneVisualPlan
 from app.storage.project_store import ensure_within_data_dir, validate_project_id
 
 router = APIRouter(tags=["projects"])
@@ -103,6 +111,12 @@ def update_project_timeline(
         payload.model_copy(update={"project": updated_project}).model_dump(mode="python")
     )
     store.save_timeline(safe_id, updated_timeline)
+    media_library = getattr(request.app.state, "media_library", None)
+    if media_library is not None:
+        try:
+            media_library.sync_project_timeline(updated_timeline)
+        except Exception:
+            pass
     return updated_timeline
 
 
@@ -165,6 +179,12 @@ def delete_project(project_id: str, request: Request) -> ProjectDeleteResponse:
     freed_bytes, deleted_export_count = result
     job_manager.evict_project(safe_id)
     export_manager.evict_project(safe_id)
+    media_library = getattr(request.app.state, "media_library", None)
+    if media_library is not None:
+        try:
+            media_library.prune_missing()
+        except Exception:
+            pass
 
     return ProjectDeleteResponse(
         deleted=True,
@@ -466,6 +486,7 @@ async def upload_scene_local_clip(
             "match_score": 1.0,
             "source_attribution": attribution,
             "needs_review": False,
+            "low_confidence": False,
             "review_reason": None,
         }
     )
@@ -490,9 +511,443 @@ async def upload_scene_local_clip(
         ).model_dump(mode="python")
     )
     store.save_timeline(project_id, updated_timeline)
+    media_library = getattr(request.app.state, "media_library", None)
+    if media_library is not None:
+        try:
+            media_library.sync_project_timeline(updated_timeline)
+        except Exception:
+            pass
     return SceneUploadClipResponse(
         timeline=updated_timeline,
         scene=updated_scene,
         uploaded_clip=uploaded_clip,
+    )
+
+
+_LIBRARY_ENTRY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+@router.get("/api/library/media/{entry_id}")
+async def get_library_media(entry_id: str, request: Request):
+    """Serve a verified reusable media file indexed in the local Foxet media library."""
+    if not _LIBRARY_ENTRY_ID_RE.fullmatch(entry_id or ""):
+        raise HTTPException(status_code=400, detail="Invalid media library entry ID.")
+
+    media_library = getattr(request.app.state, "media_library", None)
+    if media_library is None:
+        raise HTTPException(status_code=404, detail="Media library is unavailable.")
+
+    try:
+        target = media_library.get_safe_file_path(entry_id)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if target is None or not target.is_file():
+        raise HTTPException(status_code=404, detail="Library media file not found.")
+
+    media_type, _ = mimetypes.guess_type(target.name)
+    return FileResponse(
+        path=target,
+        media_type=media_type or "application/octet-stream",
+        filename=target.name,
+    )
+
+
+def _timeline_scene_to_paced(scene: Any) -> PacedScene:
+    return PacedScene(
+        id=scene.id,
+        index=scene.index,
+        start_sec=scene.start_sec,
+        end_sec=scene.end_sec,
+        duration_sec=scene.duration_sec,
+        is_hook=scene.is_hook,
+        spoken_line=scene.spoken_line,
+        words=list(scene.words),
+    )
+
+
+@router.post("/api/projects/{project_id}/reroll-weak", response_model=RerollWeakResponse)
+async def reroll_weak_scenes(project_id: str, request: Request) -> RerollWeakResponse:
+    """Regenerate metaphor/visual queries and re-search ONLY flagged or low-confidence scenes."""
+    safe_id = _require_valid_project_id(project_id)
+    if request.app.state.export_manager.has_active_export_for_project(safe_id):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot re-roll scenes for project '{safe_id}' while an export is active.",
+        )
+
+    store = request.app.state.project_store
+    timeline = store.load_timeline(safe_id)
+    if timeline is None:
+        raise HTTPException(status_code=404, detail=f"Timeline for project '{safe_id}' not found.")
+
+    weak_scenes = [
+        s
+        for s in timeline.scenes
+        if s.needs_review or s.low_confidence or s.selected_clip is None
+    ]
+    if not weak_scenes:
+        return RerollWeakResponse(
+            timeline=timeline,
+            rerolled_scene_ids=[],
+            improved_count=0,
+            remaining_weak_count=0,
+            warnings=[],
+        )
+
+    weak_ids = {s.id for s in weak_scenes}
+    all_paced = [_timeline_scene_to_paced(s) for s in timeline.scenes]
+    weak_paced = [p for p in all_paced if p.id in weak_ids]
+    stored_settings = request.app.state.settings_store.load()
+    story_service = request.app.state.job_manager._story_service
+    media_search = request.app.state.media_search_service
+    config = request.app.state.config
+
+    reroll_story = await story_service.reroll_scene_queries(
+        weak_paced,
+        all_paced,
+        story_theme=timeline.metadata.story_theme,
+        settings=timeline.settings,
+        stored_settings=stored_settings,
+        existing_queries={s.id: s.visual_query for s in weak_scenes},
+    )
+    resolved_theme = reroll_story.story_theme or timeline.metadata.story_theme
+    exclude_ids = {
+        s.selected_clip.id
+        for s in timeline.scenes
+        if s.id not in weak_ids and s.selected_clip is not None
+    }
+    search_result = await media_search.search_scenes(
+        weak_paced,
+        reroll_story.plans_by_scene_id,
+        timeline.settings,
+        stored_settings,
+        story_theme=resolved_theme,
+        cache_dir=config.pixabay_cache_dir,
+        exclude_clip_ids=exclude_ids,
+    )
+
+    updated_scenes = []
+    improved_count = 0
+    remaining_weak_count = 0
+    for scene in timeline.scenes:
+        if scene.id not in weak_ids:
+            updated_scenes.append(scene)
+            continue
+        plan = reroll_story.plans_by_scene_id[scene.id]
+        match = search_result.matches_by_scene_id[scene.id]
+        selected = match.selected_clip
+        old_score = float(scene.match_score or 0.0)
+        new_score = float(selected.match_score) if selected is not None else 0.0
+        became_clean = selected is not None and not match.needs_review and not match.low_confidence
+        if became_clean or (selected is not None and new_score > old_score + 0.01):
+            improved_count += 1
+        if match.needs_review or match.low_confidence or selected is None:
+            remaining_weak_count += 1
+
+        updated_scenes.append(
+            scene.model_copy(
+                update={
+                    "visual_query": plan.visual_query,
+                    "metaphor_query": getattr(plan, "metaphor_query", None) or None,
+                    "broad_query": getattr(plan, "broad_query", None) or plan.fallback_query or None,
+                    "fallback_query": plan.fallback_query or getattr(plan, "broad_query", None) or None,
+                    "visual_query_source": plan.source,
+                    "visual_keywords": plan.visual_keywords,
+                    "preferred_media_type": plan.preferred_media_type,
+                    "prefers_real_photo": plan.prefers_real_photo,
+                    "entity_focus": plan.entity_focus,
+                    "selected_clip": selected,
+                    "alternates": match.alternates,
+                    "match_score": selected.match_score if selected else None,
+                    "source_attribution": selected.attribution if selected else None,
+                    "needs_review": match.needs_review,
+                    "low_confidence": bool(match.low_confidence),
+                    "review_reason": match.review_reason,
+                }
+            )
+        )
+
+    all_warnings = list(
+        dict.fromkeys([*reroll_story.warnings, *search_result.warnings])
+    )
+    merged_providers = list(
+        dict.fromkeys([*timeline.metadata.providers_queried, *search_result.providers_queried])
+    )
+    updated_timeline = Timeline.model_validate(
+        timeline.model_copy(
+            update={
+                "project": timeline.project.model_copy(
+                    update={"updated_at": datetime.now(timezone.utc)}
+                ),
+                "scenes": updated_scenes,
+                "metadata": timeline.metadata.model_copy(
+                    update={
+                        "story_theme": resolved_theme,
+                        "providers_queried": merged_providers,
+                    }
+                ),
+            }
+        ).model_dump(mode="python")
+    )
+    store.save_timeline(safe_id, updated_timeline)
+    media_library = getattr(request.app.state, "media_library", None)
+    if media_library is not None:
+        try:
+            media_library.sync_project_timeline(updated_timeline)
+        except Exception:
+            pass
+
+    return RerollWeakResponse(
+        timeline=updated_timeline,
+        rerolled_scene_ids=[s.id for s in weak_scenes],
+        improved_count=improved_count,
+        remaining_weak_count=remaining_weak_count,
+        warnings=all_warnings,
+    )
+
+
+@router.get("/api/projects/{project_id}/blueprint", response_model=SceneBlueprintExportResponse)
+def export_scene_blueprint(project_id: str, request: Request) -> SceneBlueprintExportResponse:
+    """Export paced scenes with timestamps and a copy-paste prompt for external query refinement."""
+    safe_id = _require_valid_project_id(project_id)
+    timeline = request.app.state.project_store.load_timeline(safe_id)
+    if timeline is None:
+        raise HTTPException(status_code=404, detail=f"Timeline for project '{safe_id}' not found.")
+
+    theme_label = timeline.metadata.story_theme or timeline.project.name
+    paste_prompt = (
+        f"Refine the B-roll search queries below for the video '{timeline.project.name}' "
+        f"(overall theme: '{theme_label}', format: {timeline.settings.format}).\n"
+        "Preserve every scene_id and scene_index verbatim and return ONLY valid JSON matching:\n"
+        "{\n"
+        '  "story_theme": "<2-4 word domain theme>",\n'
+        '  "reroll_after_import": true,\n'
+        '  "scenes": [\n'
+        "    {\n"
+        '      "scene_id": "scene_001",\n'
+        '      "scene_index": 0,\n'
+        '      "preferred_media_type": "video" | "real_photo",\n'
+        '      "primary_query": "<2-4 word literal subject>",\n'
+        '      "metaphor_query": "<2-4 word stock-friendly visual metaphor>",\n'
+        '      "broad_query": "<2-3 word high-inventory domain fallback>",\n'
+        '      "entity_focus": null | "<canonical named person or landmark>"\n'
+        "    }\n"
+        "  ]\n"
+        "}\n"
+        "Rules: focus especially on scenes where needs_review=true or low_confidence=true; "
+        "avoid single-word queries, homonyms like bare 'current', AI art jargon, or copyrighted slogans."
+    )
+    bp_scenes = [
+        SceneBlueprintScene(
+            scene_id=scene.id,
+            scene_index=scene.index,
+            start_sec=scene.start_sec,
+            end_sec=scene.end_sec,
+            duration_sec=scene.duration_sec,
+            spoken_line=scene.spoken_line,
+            preferred_media_type=scene.preferred_media_type,
+            primary_query=scene.visual_query,
+            metaphor_query=scene.metaphor_query,
+            broad_query=scene.broad_query or scene.fallback_query,
+            entity_focus=scene.entity_focus,
+            needs_review=scene.needs_review,
+            low_confidence=scene.low_confidence,
+        )
+        for scene in timeline.scenes
+    ]
+    return SceneBlueprintExportResponse(
+        project_id=safe_id,
+        project_name=timeline.project.name,
+        story_theme=timeline.metadata.story_theme,
+        paste_prompt=paste_prompt,
+        scenes=bp_scenes,
+    )
+
+
+@router.post("/api/projects/{project_id}/blueprint", response_model=SceneBlueprintImportResponse)
+async def import_scene_blueprint(
+    project_id: str,
+    payload: SceneBlueprintImportRequest,
+    request: Request,
+) -> SceneBlueprintImportResponse:
+    """Import externally edited Scene Blueprint queries and optionally re-search updated scenes."""
+    safe_id = _require_valid_project_id(project_id)
+    if request.app.state.export_manager.has_active_export_for_project(safe_id):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot import scene blueprint for project '{safe_id}' while an export is active.",
+        )
+
+    store = request.app.state.project_store
+    timeline = store.load_timeline(safe_id)
+    if timeline is None:
+        raise HTTPException(status_code=404, detail=f"Timeline for project '{safe_id}' not found.")
+
+    by_id = {scene.id: idx for idx, scene in enumerate(timeline.scenes)}
+    by_index = {scene.index: idx for idx, scene in enumerate(timeline.scenes)}
+
+    updated_scenes = list(timeline.scenes)
+    updated_indices: list[int] = []
+    seen_indices: set[int] = set()
+    warnings: list[str] = []
+
+    for entry in payload.scenes:
+        target_idx: Optional[int] = None
+        if entry.scene_id and entry.scene_id in by_id:
+            target_idx = by_id[entry.scene_id]
+        elif entry.scene_index is not None and entry.scene_index in by_index:
+            target_idx = by_index[entry.scene_index]
+
+        if target_idx is None:
+            warnings.append(
+                f"Skipped unmatched blueprint entry (scene_id={entry.scene_id!r}, scene_index={entry.scene_index!r})."
+            )
+            continue
+
+        cur = updated_scenes[target_idx]
+        new_primary = " ".join(
+            (entry.primary_query or entry.visual_query or cur.visual_query).strip().split()
+        ) or cur.visual_query
+        new_metaphor = (
+            " ".join(entry.metaphor_query.strip().split())
+            if entry.metaphor_query is not None and entry.metaphor_query.strip()
+            else cur.metaphor_query
+        )
+        new_broad = (
+            " ".join(entry.broad_query.strip().split())
+            if entry.broad_query is not None and entry.broad_query.strip()
+            else (cur.broad_query or cur.fallback_query)
+        )
+        new_pref = entry.preferred_media_type or cur.preferred_media_type
+        new_entity = (
+            " ".join(entry.entity_focus.strip().split())
+            if entry.entity_focus is not None and entry.entity_focus.strip()
+            else (cur.entity_focus if new_pref == "real_photo" else None)
+        )
+        kw = [
+            tok
+            for tok in re.findall(r"[a-zA-Z0-9]+", f"{new_primary} {new_metaphor or ''}".lower())
+            if len(tok) >= 2
+        ][:5] or list(cur.visual_keywords)
+
+        updated_scenes[target_idx] = cur.model_copy(
+            update={
+                "visual_query": new_primary,
+                "metaphor_query": new_metaphor,
+                "broad_query": new_broad,
+                "fallback_query": new_broad,
+                "visual_query_source": "user_edited",
+                "visual_keywords": kw,
+                "preferred_media_type": new_pref,
+                "prefers_real_photo": new_pref == "real_photo",
+                "entity_focus": new_entity,
+            }
+        )
+        if target_idx not in seen_indices:
+            updated_indices.append(target_idx)
+            seen_indices.add(target_idx)
+
+    if not updated_indices:
+        raise HTTPException(
+            status_code=400,
+            detail="Blueprint payload matched zero scenes in this project.",
+        )
+
+    resolved_theme = (
+        " ".join(payload.story_theme.strip().split())
+        if payload.story_theme and payload.story_theme.strip()
+        else timeline.metadata.story_theme
+    )
+
+    rerolled_scene_ids: list[str] = []
+    merged_providers = list(timeline.metadata.providers_queried)
+
+    if payload.reroll_after_import:
+        stored_settings = request.app.state.settings_store.load()
+        media_search = request.app.state.media_search_service
+        config = request.app.state.config
+
+        target_paced = [_timeline_scene_to_paced(updated_scenes[i]) for i in updated_indices]
+        target_plans = {
+            updated_scenes[i].id: SceneVisualPlan(
+                scene_id=updated_scenes[i].id,
+                visual_query=updated_scenes[i].visual_query,
+                visual_keywords=list(updated_scenes[i].visual_keywords),
+                source="user_edited",
+                metaphor_query=updated_scenes[i].metaphor_query or "",
+                broad_query=updated_scenes[i].broad_query or updated_scenes[i].fallback_query or "",
+                fallback_query=updated_scenes[i].fallback_query or updated_scenes[i].broad_query or "",
+                prefers_real_photo=updated_scenes[i].prefers_real_photo,
+                entity_focus=updated_scenes[i].entity_focus,
+                preferred_media_type=updated_scenes[i].preferred_media_type,
+            )
+            for i in updated_indices
+        }
+        exclude_ids = {
+            s.selected_clip.id
+            for idx, s in enumerate(updated_scenes)
+            if idx not in seen_indices and s.selected_clip is not None
+        }
+        search_res = await media_search.search_scenes(
+            target_paced,
+            target_plans,
+            timeline.settings,
+            stored_settings,
+            story_theme=resolved_theme,
+            cache_dir=config.pixabay_cache_dir,
+            exclude_clip_ids=exclude_ids,
+        )
+        warnings.extend(search_res.warnings)
+        merged_providers = list(
+            dict.fromkeys([*merged_providers, *search_res.providers_queried])
+        )
+        for i in updated_indices:
+            sc = updated_scenes[i]
+            match = search_res.matches_by_scene_id.get(sc.id)
+            if match is None:
+                continue
+            selected = match.selected_clip
+            updated_scenes[i] = sc.model_copy(
+                update={
+                    "selected_clip": selected,
+                    "alternates": match.alternates,
+                    "match_score": selected.match_score if selected else None,
+                    "source_attribution": selected.attribution if selected else None,
+                    "needs_review": match.needs_review,
+                    "low_confidence": bool(match.low_confidence),
+                    "review_reason": match.review_reason,
+                }
+            )
+            rerolled_scene_ids.append(sc.id)
+
+    updated_timeline = Timeline.model_validate(
+        timeline.model_copy(
+            update={
+                "project": timeline.project.model_copy(
+                    update={"updated_at": datetime.now(timezone.utc)}
+                ),
+                "scenes": updated_scenes,
+                "metadata": timeline.metadata.model_copy(
+                    update={
+                        "story_theme": resolved_theme,
+                        "providers_queried": merged_providers,
+                    }
+                ),
+            }
+        ).model_dump(mode="python")
+    )
+    store.save_timeline(safe_id, updated_timeline)
+    media_library = getattr(request.app.state, "media_library", None)
+    if media_library is not None:
+        try:
+            media_library.sync_project_timeline(updated_timeline)
+        except Exception:
+            pass
+
+    return SceneBlueprintImportResponse(
+        timeline=updated_timeline,
+        updated_scene_ids=[updated_scenes[i].id for i in updated_indices],
+        rerolled_scene_ids=rerolled_scene_ids,
+        warnings=list(dict.fromkeys(warnings)),
     )
 

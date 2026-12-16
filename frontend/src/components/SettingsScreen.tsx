@@ -52,7 +52,9 @@ interface SettingsScreenProps {
 }
 
 interface StockKeyState {
+  pexels: string;
   coverr: string;
+  unsplash: string;
   smithsonian: string;
   europeana: string;
 }
@@ -179,7 +181,9 @@ export function SettingsScreen({
   onSettingsSaved,
 }: SettingsScreenProps) {
   const [stockDrafts, setStockDrafts] = useState<StockKeyState>({
+    pexels: "",
     coverr: "",
+    unsplash: "",
     smithsonian: "",
     europeana: "",
   });
@@ -276,6 +280,8 @@ export function SettingsScreen({
     ).length;
     const anyPix = pixabaySlots.some((s) => s.configured);
     const coverrConfigured = Boolean(settings?.keys.coverr.configured);
+    const pexelsConfigured = Boolean(settings?.keys.pexels?.configured);
+    const unsplashConfigured = Boolean(settings?.keys.unsplash?.configured);
     const realPhotosEnabled = settings?.enable_real_photos ?? true;
 
     return [
@@ -317,6 +323,28 @@ export function SettingsScreen({
         message: coverrConfigured
           ? "Key saved — click Test All Providers to verify"
           : "Not configured",
+      },
+      {
+        id: "pexels",
+        name: "Pexels",
+        status: pexelsConfigured ? "amber" : "not_configured",
+        configured: pexelsConfigured,
+        enabled: pexelsConfigured,
+        latency_ms: null,
+        message: pexelsConfigured
+          ? "Key saved — click Test All Providers to verify"
+          : "Optional (not configured)",
+      },
+      {
+        id: "unsplash",
+        name: "Unsplash",
+        status: unsplashConfigured ? "amber" : "not_configured",
+        configured: unsplashConfigured,
+        enabled: unsplashConfigured,
+        latency_ms: null,
+        message: unsplashConfigured
+          ? "Key saved — click Test All Providers to verify"
+          : "Optional (not configured)",
       },
       {
         id: "wikipedia",
@@ -397,6 +425,9 @@ export function SettingsScreen({
   const [enableRealPhotos, setEnableRealPhotos] = useState<boolean>(
     settings?.enable_real_photos ?? true,
   );
+  const [reusePastProjectMedia, setReusePastProjectMedia] = useState<boolean>(
+    settings?.reuse_past_project_media ?? true,
+  );
   const [savingVisual, setSavingVisual] = useState(false);
   const [visualError, setVisualError] = useState<string | null>(null);
 
@@ -422,6 +453,7 @@ export function SettingsScreen({
     setScoringMode(settings.visual_scoring_mode);
     setAiClipVerification(settings.ai_clip_verification ?? true);
     setEnableRealPhotos(settings.enable_real_photos ?? true);
+    setReusePastProjectMedia(settings.reuse_past_project_media ?? true);
     if (settings.pacing_sections) {
       setBestUntilMin(String(settings.pacing_sections.best_until_min));
       setBetterUntilMin(String(settings.pacing_sections.better_until_min));
@@ -711,7 +743,9 @@ export function SettingsScreen({
     setStockNotice(null);
     try {
       const payload: SettingsUpdateRequest = {};
+      if (field === "pexels") payload.pexels_api_key = raw;
       if (field === "coverr") payload.coverr_api_key = raw;
+      if (field === "unsplash") payload.unsplash_access_key = raw;
       if (field === "smithsonian") payload.smithsonian_api_key = raw;
       if (field === "europeana") payload.europeana_api_key = raw;
       const updated = await updateSettings(payload);
@@ -733,7 +767,9 @@ export function SettingsScreen({
     setStockNotice(null);
     try {
       const payload: SettingsUpdateRequest = {};
+      if (field === "pexels") payload.pexels_api_key = "";
       if (field === "coverr") payload.coverr_api_key = "";
+      if (field === "unsplash") payload.unsplash_access_key = "";
       if (field === "smithsonian") payload.smithsonian_api_key = "";
       if (field === "europeana") payload.europeana_api_key = "";
       const updated = await updateSettings(payload);
@@ -914,6 +950,7 @@ export function SettingsScreen({
         visual_scoring_mode: scoringMode,
         ai_clip_verification: aiClipVerification,
         enable_real_photos: enableRealPhotos,
+        reuse_past_project_media: reusePastProjectMedia,
       });
       onSettingsSaved(updated, "Visual check & photo settings saved.");
     } catch (err) {
@@ -971,6 +1008,20 @@ export function SettingsScreen({
     optionalTag?: boolean;
   }> = [
     {
+      field: "pexels",
+      label: "Pexels API Key",
+      placeholder: "Enter Pexels API key",
+      configured: Boolean(settings?.keys.pexels?.configured),
+      masked: settings?.keys.pexels?.masked ?? null,
+      description:
+        "Optional free HD stock videos and photos fallback via api.pexels.com (silently skipped when unset).",
+      linkUrl: "https://www.pexels.com/api/",
+      linkLabel: "pexels.com/api",
+      attributionText: "Photos and Videos by Pexels",
+      attributionUrl: "https://www.pexels.com",
+      optionalTag: true,
+    },
+    {
       field: "coverr",
       label: "Coverr API Key",
       placeholder: "Enter Coverr API key",
@@ -982,6 +1033,20 @@ export function SettingsScreen({
       linkLabel: "coverr.co/developers",
       attributionText: "Videos by Coverr",
       attributionUrl: "https://coverr.co",
+    },
+    {
+      field: "unsplash",
+      label: "Unsplash Access Key",
+      placeholder: "Enter Unsplash Access Key",
+      configured: Boolean(settings?.keys.unsplash?.configured),
+      masked: settings?.keys.unsplash?.masked ?? null,
+      description:
+        "Optional high-res landscape photography fallback via api.unsplash.com.",
+      linkUrl: "https://unsplash.com/developers",
+      linkLabel: "unsplash.com/developers",
+      attributionText: "Photos by Unsplash",
+      attributionUrl: "https://unsplash.com",
+      optionalTag: true,
     },
     {
       field: "smithsonian",
@@ -1897,6 +1962,18 @@ export function SettingsScreen({
                   className="h-4 w-4 rounded border-slate-300 text-amber-600 focus:ring-amber-500"
                 />
                 <span>Real photos for key people, places and events</span>
+              </label>
+
+              <label className="flex cursor-pointer items-center gap-2.5 text-sm text-slate-800 dark:text-slate-200">
+                <input
+                  type="checkbox"
+                  checked={reusePastProjectMedia}
+                  onChange={(event) =>
+                    setReusePastProjectMedia(event.target.checked)
+                  }
+                  className="h-4 w-4 rounded border-slate-300 text-amber-600 focus:ring-amber-500"
+                />
+                <span>Reuse verified B-roll from past Foxet projects</span>
               </label>
             </div>
 

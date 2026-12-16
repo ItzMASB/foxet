@@ -309,9 +309,18 @@ def test_health_and_providers_health_live_and_static(tmp_path: Path, monkeypatch
         static_json = static_resp.json()
         assert static_json["live"] is False
         by_id = {p["id"]: p for p in static_json["providers"]}
-        assert set(by_id.keys()) == {"gemini", "pixabay", "coverr", "wikipedia"}
+        assert set(by_id.keys()) == {
+            "gemini",
+            "pixabay",
+            "coverr",
+            "pexels",
+            "unsplash",
+            "wikipedia",
+        }
         assert by_id["wikipedia"]["status"] == "green"
         assert by_id["gemini"]["configured"] is True
+        assert by_id["pexels"]["status"] == "not_configured"
+        assert by_id["unsplash"]["status"] == "not_configured"
 
         live_resp = client.get("/api/providers/health?live=true")
         assert live_resp.status_code == 200
@@ -321,6 +330,8 @@ def test_health_and_providers_health_live_and_static(tmp_path: Path, monkeypatch
         assert live_by_id["gemini"]["status"] == "green"
         assert live_by_id["pixabay"]["status"] == "green"
         assert live_by_id["coverr"]["status"] == "red"
+        assert live_by_id["pexels"]["status"] == "not_configured"
+        assert live_by_id["unsplash"]["status"] == "not_configured"
         assert live_by_id["wikipedia"]["status"] == "green"
 
         raw_body = live_resp.text

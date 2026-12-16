@@ -376,3 +376,48 @@ export async function testPixabaySlot(
   }
   return (await response.json()) as TestPixabaySlotResponse;
 }
+
+export async function rerollWeakScenes(
+  projectId: string,
+): Promise<import("../types/contract").RerollWeakResponse> {
+  const response = await fetch(
+    resolveApiUrl(`/api/projects/${encodeURIComponent(projectId)}/reroll-weak`),
+    {
+      method: "POST",
+    },
+  );
+  if (!response.ok) {
+    throw new Error(await parseErrorDetail(response, "Failed to re-roll weak scenes"));
+  }
+  return (await response.json()) as import("../types/contract").RerollWeakResponse;
+}
+
+export async function exportSceneBlueprint(
+  projectId: string,
+): Promise<import("../types/contract").SceneBlueprintExportResponse> {
+  const response = await fetch(
+    resolveApiUrl(`/api/projects/${encodeURIComponent(projectId)}/blueprint`),
+  );
+  if (!response.ok) {
+    throw new Error(await parseErrorDetail(response, "Failed to export scene blueprint"));
+  }
+  return (await response.json()) as import("../types/contract").SceneBlueprintExportResponse;
+}
+
+export async function importSceneBlueprint(
+  projectId: string,
+  payload: import("../types/contract").SceneBlueprintImportRequest,
+): Promise<import("../types/contract").SceneBlueprintImportResponse> {
+  const response = await fetch(
+    resolveApiUrl(`/api/projects/${encodeURIComponent(projectId)}/blueprint`),
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    },
+  );
+  if (!response.ok) {
+    throw new Error(await parseErrorDetail(response, "Failed to import scene blueprint"));
+  }
+  return (await response.json()) as import("../types/contract").SceneBlueprintImportResponse;
+}

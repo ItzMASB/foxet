@@ -78,6 +78,7 @@ class JobManager:
         story_service: StoryService,
         media_search_service: MediaSearchService,
         llm_router: Optional[LLMRouter] = None,
+        media_library: Optional[object] = None,
     ) -> None:
         self._config = config
         self._settings_store = settings_store
@@ -85,6 +86,7 @@ class JobManager:
         self._transcriber = transcriber
         self._story_service = story_service
         self._media_search_service = media_search_service
+        self._media_library = media_library
         self._llm_router = llm_router or getattr(story_service, "_llm_router", None) or LLMRouter(config)
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._job_projects: dict[str, str] = {}
@@ -397,7 +399,7 @@ class JobManager:
             self._start_step(
                 job,
                 "searching",
-                "Searching Coverr, Pixabay, and real-photo archives...",
+                "Searching Coverr, Pixabay, Pexels, Unsplash, local library & photo archives...",
             )
 
             def _on_search_progress(
@@ -461,7 +463,9 @@ class JobManager:
                         spoken_line=paced.spoken_line,
                         words=paced.words,
                         visual_query=plan.visual_query,
-                        fallback_query=plan.fallback_query or None,
+                        metaphor_query=getattr(plan, "metaphor_query", None) or None,
+                        broad_query=getattr(plan, "broad_query", None) or plan.fallback_query or None,
+                        fallback_query=plan.fallback_query or getattr(plan, "broad_query", None) or None,
                         visual_query_source=plan.source,
                         visual_keywords=plan.visual_keywords,
                         preferred_media_type=plan.preferred_media_type,
@@ -472,6 +476,7 @@ class JobManager:
                         match_score=selected.match_score if selected else None,
                         source_attribution=selected.attribution if selected else None,
                         needs_review=match.needs_review,
+                        low_confidence=bool(getattr(match, "low_confidence", False)),
                         review_reason=match.review_reason,
                     )
                 )
@@ -506,6 +511,11 @@ class JobManager:
                 ),
             )
             self._project_store.save_timeline(job.project_id, timeline)
+            if self._media_library is not None:
+                try:
+                    await asyncio.to_thread(self._media_library.sync_project_timeline, timeline)
+                except Exception as lib_exc:
+                    logger.debug("Media library timeline sync skipped: %s", lib_exc)
             self._complete_step(
                 job,
                 "assembling",

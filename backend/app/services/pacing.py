@@ -44,11 +44,18 @@ _INTRO_LEAD_WORDS: frozenset[str] = frozenset(
         "meanwhile", "however", "suddenly", "finally", "eventually", "today",
         "once", "still", "yet", "just", "even", "here", "there", "as", "when",
         "while", "though", "although", "despite",
+        "across", "through", "along", "between", "about", "around", "and", "but",
+        "so", "or", "with", "without", "because", "instead", "moreover",
+        "furthermore", "besides", "otherwise", "therefore", "thus", "hence",
     }
 )
 
 _TIME_UNIT_WORDS: frozenset[str] = frozenset(
-    {"year", "years", "decade", "decades", "century", "centuries", "month", "months", "day", "days"}
+    {
+        "year", "years", "decade", "decades", "century", "centuries",
+        "month", "months", "week", "weeks", "day", "days", "hour", "hours",
+        "minute", "minutes",
+    }
 )
 
 _PROTECTED_COMPOUND_PHRASES: frozenset[str] = frozenset(
@@ -230,12 +237,21 @@ def _cuts_inside_compound_phrase(sent_words: list[TimedWord], cut_idx: int) -> b
 
 
 def _is_tiny_intro_fragment(words_slice: list[TimedWord], dur_sec: float) -> bool:
+    """Detect short intro or connector fragments (<2.3s) that should stay attached to an adjacent clause."""
     if not words_slice:
         return True
     if dur_sec < 1.3 or len(words_slice) <= 2:
         return True
-    if len(words_slice) <= 3:
-        clean = [_clean_word_token(w.word) for w in words_slice]
+    clean = [_clean_word_token(w.word) for w in words_slice if _clean_word_token(w.word)]
+    if dur_sec < 2.3 and len(words_slice) <= 5 and clean:
+        if clean[0] in _INTRO_LEAD_WORDS:
+            return True
+        if any((tok.isdigit() and len(tok) == 4) or tok in _TIME_UNIT_WORDS for tok in clean):
+            return True
+        meaningful = [tok for tok in clean if tok not in _INTRO_LEAD_WORDS and not tok.isdigit()]
+        if len(meaningful) <= 1:
+            return True
+    if len(words_slice) <= 3 and clean:
         if clean[0] in _INTRO_LEAD_WORDS:
             return True
         if any((tok.isdigit() and len(tok) == 4) or tok in _TIME_UNIT_WORDS for tok in clean):
@@ -280,7 +296,7 @@ def _score_internal_split(
     *,
     is_sentence_start: bool = False,
 ) -> float:
-    """Lower cost = cleaner internal clause split without leaving tiny intro fragments or split compounds."""
+    """Lower cost = cleaner internal clause split without leaving tiny connector fragments or split compounds."""
     word = sent_words[idx]
     next_word = sent_words[idx + 1]
     boundary = _midpoint(word, next_word)
@@ -291,7 +307,10 @@ def _score_internal_split(
         return float("inf")
     if _cuts_inside_compound_phrase(sent_words, idx):
         return float("inf")
-    if is_sentence_start and _is_tiny_intro_fragment(sent_words[: idx + 1], left_dur):
+    if _is_tiny_intro_fragment(sent_words[: idx + 1], left_dur):
+        if is_sentence_start or left_dur < 2.3:
+            return float("inf")
+    if _is_tiny_intro_fragment(sent_words[idx + 1 :], right_dur) and right_dur < 2.3:
         return float("inf")
 
     stripped = word.word.strip().rstrip("\"'”’)]")
@@ -390,12 +409,28 @@ def _split_sentence_words(
         cursor_idx += best_local_idx + 1
         seg_start = boundary
 
-    # Safeguard: ensure any leading tiny intro clause merges cleanly into the following clause of the same sentence.
-    if len(pieces) >= 2:
-        first_s, first_e, first_w = pieces[0]
-        second_s, second_e, second_w = pieces[1]
-        if _is_tiny_intro_fragment(first_w, first_e - first_s) and (second_e - first_s) <= profile.max_sec + 1.5:
-            pieces[0:2] = [(first_s, second_e, first_w + second_w)]
+    # Safeguard: merge any short connector fragment (<2.3s) inside this sentence into its adjacent clause.
+    idx_merge = 0
+    while len(pieces) >= 2 and idx_merge < len(pieces):
+        cur_s, cur_e, cur_w = pieces[idx_merge]
+        cur_dur = cur_e - cur_s
+        if not _is_tiny_intro_fragment(cur_w, cur_dur):
+            idx_merge += 1
+            continue
+        merged_done = False
+        if idx_merge + 1 < len(pieces):
+            nxt_s, nxt_e, nxt_w = pieces[idx_merge + 1]
+            if (nxt_e - cur_s) <= profile.max_sec + 1.5:
+                pieces[idx_merge : idx_merge + 2] = [(cur_s, nxt_e, cur_w + nxt_w)]
+                merged_done = True
+        if not merged_done and idx_merge > 0:
+            prv_s, prv_e, prv_w = pieces[idx_merge - 1]
+            if (cur_e - prv_s) <= profile.max_sec + 1.5:
+                pieces[idx_merge - 1 : idx_merge + 1] = [(prv_s, cur_e, prv_w + cur_w)]
+                idx_merge = max(0, idx_merge - 1)
+                merged_done = True
+        if not merged_done:
+            idx_merge += 1
 
     is_whole = len(pieces) == 1
     return [
@@ -438,7 +473,7 @@ def pace_words_into_scenes(
         profile, _ = _profile_for_scene_start(sent_start, settings, pacing_sections)
         units.extend(_split_sentence_words(sent_words, sent_start, sent_end, profile))
 
-    # Step 3: Merge only consecutive intact short sentences when allowed (never merge split sentence tails).
+    # Step 3: Merge micro-connector fragments (<2.3s) or consecutive short sentences within max scene duration.
     merged_groups: list[tuple[float, float, bool, list[TimedWord], bool]] = []
     for unit in units:
         profile, is_hook = _profile_for_scene_start(unit.start_sec, settings, pacing_sections)
@@ -456,8 +491,20 @@ def pace_words_into_scenes(
         combined_dur = unit.end_sec - prev_start
         pause_between = max(0.0, unit.words[0].start_sec - prev_words[-1].end_sec)
 
+        prev_ends_sentence = bool(prev_words and _is_sentence_end_word(prev_words[-1].word))
         both_whole = prev_whole and unit.is_whole_sentence
         is_tiny_fragment = unit_dur < 0.8 or prev_dur < 0.85
+        prev_is_micro_connector = (
+            prev_dur < 2.3
+            and len(prev_words) <= 5
+            and _is_tiny_intro_fragment(prev_words, prev_dur)
+            and (not prev_hook or prev_dur < 1.3 or not prev_ends_sentence)
+        )
+        unit_is_non_sentence_micro = (
+            not prev_ends_sentence
+            and unit_dur < 2.3
+            and _is_tiny_intro_fragment(unit.words, unit_dur)
+        )
         relaxed_merge = (
             prev_profile.min_sec >= 5.0
             and prev_dur < 3.05
@@ -468,16 +515,22 @@ def pace_words_into_scenes(
             and pause_between < 0.5
         )
 
-        if both_whole and (
-            (is_tiny_fragment and combined_dur <= prev_profile.max_sec + 1.5)
-            or relaxed_merge
+        if (
+            (prev_is_micro_connector or unit_is_non_sentence_micro)
+            and combined_dur <= max(prev_profile.max_sec + 1.5, profile.max_sec + 1.0)
+        ) or (
+            both_whole
+            and (
+                (is_tiny_fragment and combined_dur <= prev_profile.max_sec + 1.5)
+                or relaxed_merge
+            )
         ):
             merged_groups[-1] = (
                 prev_start,
                 unit.end_sec,
                 prev_hook,
                 prev_words + unit.words,
-                True,
+                prev_whole and unit.is_whole_sentence,
             )
         else:
             merged_groups.append(

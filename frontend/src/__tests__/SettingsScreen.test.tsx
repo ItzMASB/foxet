@@ -14,8 +14,10 @@ function jsonResponse(body: unknown, status = 200): Response {
 function makeSettings(): SettingsResponse {
   return {
     keys: {
+      pexels: { configured: false, masked: null },
       coverr: { configured: false, masked: null },
       pixabay: { configured: true, masked: "••••••••8901" },
+      unsplash: { configured: false, masked: null },
       smithsonian: { configured: false, masked: null },
       europeana: { configured: false, masked: null },
       gemini: { configured: true, masked: "••••••••4321" },
@@ -117,6 +119,7 @@ function makeSettings(): SettingsResponse {
       },
     ],
     enable_real_photos: true,
+    reuse_past_project_media: true,
     ai_clip_verification: true,
     pacing_sections: {
       best_until_min: 2,
@@ -144,7 +147,9 @@ function installSettingsFetchMock(initialState: SettingsResponse) {
       const body = JSON.parse(String(init.body)) as SettingsUpdateRequest;
       putPayloads.push(body);
       const next = structuredClone(state);
+      if (body.pexels_api_key) next.keys.pexels = { configured: true, masked: "••••pxls" };
       if (body.coverr_api_key) next.keys.coverr = { configured: true, masked: "••••cvrr" };
+      if (body.unsplash_access_key) next.keys.unsplash = { configured: true, masked: "••••unsp" };
       if (body.smithsonian_api_key) next.keys.smithsonian = { configured: true, masked: "••••smth" };
       if (body.europeana_api_key) next.keys.europeana = { configured: true, masked: "••••euro" };
       if (body.pixabay_key_slots) {
@@ -203,6 +208,9 @@ function installSettingsFetchMock(initialState: SettingsResponse) {
       if (typeof body.enable_real_photos === "boolean") {
         next.enable_real_photos = body.enable_real_photos;
       }
+      if (typeof body.reuse_past_project_media === "boolean") {
+        next.reuse_past_project_media = body.reuse_past_project_media;
+      }
       if (body.pacing_sections) next.pacing_sections = body.pacing_sections;
       state = next;
       return jsonResponse(next);
@@ -245,25 +253,32 @@ describe("SettingsScreen 2-column page", () => {
     vi.restoreAllMocks();
   });
 
-  it("renders stock/archive keys, Pixabay slots, 7 AI slots, no-key archive info, and never mentions Pexels", () => {
+  it("renders stock/archive keys, Pixabay slots, Pexels/Unsplash optional slots, 7 AI slots, and reuse toggle", () => {
     render(<SettingsScreen settings={makeSettings()} onSettingsSaved={vi.fn()} />);
 
     expect(screen.getByTestId("pixabay-slot-pixabay_1")).toBeInTheDocument();
     expect(screen.getByLabelText("Pixabay #1 API Key")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Add Pixabay Key/i })).toBeInTheDocument();
+    expect(screen.getByLabelText(/Pexels API Key/i)).toBeInTheDocument();
     expect(screen.getByLabelText("Coverr API Key")).toBeInTheDocument();
     expect(screen.getByText("Videos by Coverr")).toBeInTheDocument();
+    expect(screen.getByLabelText(/Unsplash Access Key/i)).toBeInTheDocument();
     expect(screen.getByLabelText(/Smithsonian API Key/i)).toBeInTheDocument();
     expect(screen.getByLabelText(/Europeana API Key/i)).toBeInTheDocument();
     expect(screen.getByText(/No-key photo archives active/i)).toBeInTheDocument();
+    expect(
+      screen.getByLabelText("Reuse verified B-roll from past Foxet projects"),
+    ).toBeChecked();
+
+    const healthStrip = screen.getByRole("region", { name: "Provider Health Strip" });
+    expect(within(healthStrip).getByText("Pexels")).toBeInTheDocument();
+    expect(within(healthStrip).getByText("Unsplash")).toBeInTheDocument();
 
     expect(screen.getByTestId("ai-slot-gemini_1")).toBeInTheDocument();
     expect(screen.getByTestId("ai-slot-gemini_4")).toBeInTheDocument();
     expect(screen.getByTestId("ai-slot-openrouter")).toBeInTheDocument();
     expect(screen.getByTestId("ai-slot-groq")).toBeInTheDocument();
     expect(screen.getByTestId("ai-slot-ollama")).toBeInTheDocument();
-
-    expect(screen.queryByText(/pexels/i)).not.toBeInTheDocument();
   });
 
   it("adds, tests (saved vs unsaved), saves, toggles, reorders, and removes multiple Pixabay key slots", async () => {
@@ -443,6 +458,9 @@ describe("SettingsScreen 2-column page", () => {
     await user.selectOptions(visualSelect, "full");
     expect(visualSelect.value).toBe("full");
     await user.click(screen.getByLabelText("AI clip verification (accuracy)"));
+    await user.click(
+      screen.getByLabelText("Reuse verified B-roll from past Foxet projects"),
+    );
     await user.click(screen.getByRole("button", { name: "Save visual settings" }));
     await waitFor(() =>
       expect(
@@ -450,7 +468,8 @@ describe("SettingsScreen 2-column page", () => {
           (p) =>
             p.visual_scoring_mode === "full" &&
             p.ai_clip_verification === false &&
-            p.enable_real_photos === true,
+            p.enable_real_photos === true &&
+            p.reuse_past_project_media === false,
         ),
       ).toBe(true),
     );
@@ -477,6 +496,39 @@ describe("SettingsScreen 2-column page", () => {
             p.pacing_sections?.best_until_min === 1.5 &&
             p.pacing_sections?.better_until_min === 5 &&
             p.pacing_sections?.good_until_min === 10,
+        ),
+      ).toBe(true),
+    );
+  });
+
+  it("saves optional Pexels and Unsplash API keys cleanly", async () => {
+    const mock = installSettingsFetchMock(makeSettings());
+    const onSettingsSaved = vi.fn();
+    const user = userEvent.setup();
+    render(
+      <SettingsScreen settings={mock.getState()} onSettingsSaved={onSettingsSaved} />,
+    );
+
+    const pexelsInput = screen.getByLabelText(/Pexels API Key/i);
+    await user.type(pexelsInput, "px_test_key_1234");
+    const pexelsCard = pexelsInput.closest("div")?.parentElement as HTMLElement;
+    await user.click(within(pexelsCard).getByRole("button", { name: "Save" }));
+
+    await waitFor(() =>
+      expect(
+        mock.putPayloads.some((p) => p.pexels_api_key === "px_test_key_1234"),
+      ).toBe(true),
+    );
+
+    const unsplashInput = screen.getByLabelText(/Unsplash Access Key/i);
+    await user.type(unsplashInput, "un_test_key_5678");
+    const unsplashCard = unsplashInput.closest("div")?.parentElement as HTMLElement;
+    await user.click(within(unsplashCard).getByRole("button", { name: "Save" }));
+
+    await waitFor(() =>
+      expect(
+        mock.putPayloads.some(
+          (p) => p.unsplash_access_key === "un_test_key_5678",
         ),
       ).toBe(true),
     );

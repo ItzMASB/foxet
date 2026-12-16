@@ -46,7 +46,7 @@ export function Sidebar({
   hasActiveJob,
   theme,
   copyingDiagnostics,
-  appVersion = "1.0.1",
+  appVersion = "1.0.2",
   isDesktopRuntime = false,
   checkingUpdate = false,
   updateStatusText = null,

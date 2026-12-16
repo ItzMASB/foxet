@@ -174,12 +174,29 @@ class StorySceneQuery(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     scene_id: str
-    visual_query: str = Field(..., min_length=1)
+    primary_query: Optional[str] = None
+    visual_query: str = ""
+    metaphor_query: Optional[str] = None
+    broad_query: Optional[str] = None
     fallback_query: Optional[str] = None
     visual_keywords: list[str] = Field(default_factory=list)
     preferred_media_type: Optional[PreferredMediaType] = None
     prefers_real_photo: Optional[bool] = None
     entity_focus: Optional[str] = None
+
+    def model_post_init(self, __context: Any) -> None:
+        primary = (self.primary_query or "").strip()
+        visual = (self.visual_query or "").strip()
+        if not visual and primary:
+            self.visual_query = primary
+        elif not primary and visual:
+            self.primary_query = visual
+        broad = (self.broad_query or "").strip()
+        fallback = (self.fallback_query or "").strip()
+        if not fallback and broad:
+            self.fallback_query = broad
+        elif not broad and fallback:
+            self.broad_query = fallback
 
 
 class StoryQueryBatch(BaseModel):
@@ -199,12 +216,14 @@ class _StoryThemeResponse(BaseModel):
 
 @dataclass(frozen=True)
 class SceneVisualPlan:
-    """Resolved visual query, thematic fallback query, keywords, and preferred media routing."""
+    """Resolved 3-tier visual queries (primary/metaphor/broad), keywords, and preferred media routing."""
 
     scene_id: str
     visual_query: str
     visual_keywords: list[str]
     source: VisualQuerySource
+    metaphor_query: str = ""
+    broad_query: str = ""
     fallback_query: str = ""
     prefers_real_photo: bool = False
     entity_focus: Optional[str] = None
@@ -215,6 +234,13 @@ class SceneVisualPlan:
             object.__setattr__(self, "prefers_real_photo", True)
         elif self.prefers_real_photo and self.preferred_media_type != "real_photo":
             object.__setattr__(self, "preferred_media_type", "real_photo")
+
+        broad = (self.broad_query or "").strip()
+        fallback = (self.fallback_query or "").strip()
+        if broad and not fallback:
+            object.__setattr__(self, "fallback_query", broad)
+        elif fallback and not broad:
+            object.__setattr__(self, "broad_query", fallback)
 
 
 @dataclass(frozen=True)
@@ -357,11 +383,48 @@ def _sanitize_video_query(
     return clean
 
 
+_METAPHOR_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:decades?|centur(?:y|ies)|years?|months?|waiting|deadline|history|past|future)\b", re.I), "hourglass sand falling"),
+    (re.compile(r"\b(?:strategy|competi(?:ng|tion)|rival|game|plan|decision|choice)\b", re.I), "chess pieces board"),
+    (re.compile(r"\b(?:profit|market|stock|invest|wealth|cost|economy|financ|debt|revenue)\b", re.I), "financial growth chart"),
+    (re.compile(r"\b(?:network|connect|internet|software|system|code|digital|data|algorithm)\b", re.I), "glowing network pathways"),
+    (re.compile(r"\b(?:stress|lonely|fear|sad|doubt|anxi|grief|think|reflect|regret)\b", re.I), "person looking out window"),
+    (re.compile(r"\b(?:struggle|overcome|climb|challenge|risk|persist|endure|hardship)\b", re.I), "mountain climb mist"),
+    (re.compile(r"\b(?:idea|invent|discover|breakthrough|research|experiment|curios|clue)\b", re.I), "lightbulb glowing dark"),
+    (re.compile(r"\b(?:team|partner|agree|deal|negotiat|company|leadership|meeting)\b", re.I), "business team meeting"),
+)
+
+
+def _build_local_metaphor_query(
+    *,
+    spoken_line: str,
+    story_theme: str,
+    keywords: list[str],
+    visual_query: str,
+    theme_tokens: list[str],
+) -> str:
+    for pattern, metaphor in _METAPHOR_PATTERNS:
+        if pattern.search(spoken_line) and metaphor.lower() != visual_query.lower():
+            return metaphor
+    alt_words = [
+        tok
+        for tok in ([*keywords[1:3], *theme_tokens])
+        if tok.lower() not in visual_query.lower() and tok.lower() not in GENERIC_VAGUE_WORDS
+    ]
+    if len(alt_words) >= 2:
+        return " ".join(alt_words[:3])
+    return _normalize_2_to_4_word_query(
+        f"{story_theme} abstract motion" if story_theme else "hourglass sand falling",
+        theme_tokens=theme_tokens,
+        backup_tokens=keywords,
+    )
+
+
 def extract_local_visual_queries(
     full_transcript: str,
     scenes: list[PacedScene],
 ) -> tuple[dict[str, SceneVisualPlan], str]:
-    """Pure-Python TF-IDF keyword extraction fallback generating theme-locked 2-4 word queries."""
+    """Pure-Python TF-IDF keyword extraction fallback generating domain-agnostic 3-tier queries."""
     story_theme = _infer_local_story_theme(full_transcript)
     theme_tokens = _tokenize(story_theme)
     global_counts = Counter(_tokenize(full_transcript))
@@ -413,17 +476,31 @@ def extract_local_visual_queries(
             story_theme=story_theme,
             prefers_photo=prefers_photo,
         )
-        fallback_query = _normalize_2_to_4_word_query(
+        broad_query = _normalize_2_to_4_word_query(
             story_theme,
             theme_tokens=theme_tokens,
             backup_tokens=keywords,
+        )
+        metaphor_query = _sanitize_video_query(
+            _build_local_metaphor_query(
+                spoken_line=scene.spoken_line,
+                story_theme=story_theme,
+                keywords=keywords,
+                visual_query=visual_query,
+                theme_tokens=theme_tokens,
+            ),
+            spoken_line=scene.spoken_line,
+            story_theme=story_theme,
+            prefers_photo=False,
         )
         plans[scene.id] = SceneVisualPlan(
             scene_id=scene.id,
             visual_query=visual_query,
             visual_keywords=keywords[:4],
             source="fallback",
-            fallback_query=fallback_query,
+            metaphor_query=metaphor_query,
+            broad_query=broad_query,
+            fallback_query=broad_query,
             preferred_media_type="real_photo" if prefers_photo else "video",
             prefers_real_photo=prefers_photo,
             entity_focus=entity_focus,
@@ -444,37 +521,38 @@ def _build_story_prompt(
             "start_sec": scene.start_sec,
             "end_sec": scene.end_sec,
             "is_hook": scene.is_hook,
+            "prev_text": scenes[i - 1].spoken_line if i > 0 else "",
             "spoken_line": scene.spoken_line,
+            "next_text": scenes[i + 1].spoken_line if i + 1 < len(scenes) else "",
         }
-        for scene in scenes
+        for i, scene in enumerate(scenes)
     ]
     return (
-        "You are a documentary & B-roll film director. Analyze the full transcript FIRST to extract a concise "
-        "global story_theme (2 to 4 words, e.g. 'deep space exploration' or 'ancient roman history'), then generate "
-        "concrete, theme-locked visual stock search queries for every scene.\n"
+        "You are an expert B-roll film director working across ANY subject or script genre "
+        "(history, biography, finance, health, psychology, true crime, travel, nature, science, business, lifestyle, or tech). "
+        "Analyze the full script FIRST to extract a concise global story_theme (2 to 4 words capturing the domain/setting), "
+        "then generate three domain-adapted, stock-searchable queries for every scene using prev_text and next_text for continuity.\n"
         f"Target aspect format: {settings.format}\n"
         f"Pacing profile: {settings.pace}\n"
         f"Hook mode: {settings.hook}\n\n"
         "Strict rules:\n"
         "- Return top-level story_theme (2 to 4 words) plus one scenes entry per scene_id.\n"
-        "- visual_query MUST be a concrete 2 to 4 word phrase anchored in story_theme and the spoken line "
-        "(e.g. 'Saturn rings deep space', 'Mars rover dusty crater').\n"
+        "- primary_query (also set visual_query identically if needed): 2 to 4 word concrete LITERAL subject matching the narration "
+        "(e.g. 'ancient roman colosseum ruins', 'microscope laboratory sample', 'stock exchange trading floor', 'city traffic night').\n"
+        "- metaphor_query: 2 to 4 word viewer-engaging, stock-friendly VISUAL METAPHOR aligned with the narration's emotional or conceptual meaning "
+        "(e.g. 'hourglass sand falling close up', 'person looking out rain window', 'chess pieces strategy board', 'glowing network pathways').\n"
+        "- broad_query (also fallback_query): reliable 2 to 3 word HIGH-INVENTORY fallback matching the script's overall domain "
+        "(e.g. 'historical architecture', 'medical research', 'business office meeting', 'forest landscape'), avoiding unsearchable niche jargon.\n"
         "- AVOID homonyms that trigger wrong stock footage: for electricity/power scenes, NEVER emit bare 'current' or "
         "'alternating current' (which returns ocean water currents); use 'electric arc lightning' or 'high voltage electricity'.\n"
-        "- NEVER interpret idioms, transitions, distances, or screens literally without story_theme context "
-        "(e.g., in a space documentary, 'to turn the camera around' -> 'spacecraft camera space', NOT an office desk or laptop; "
-        "'billions of miles away' -> 'deep space stars galaxy', NOT empty desert highways; "
-        "'back to our screens' -> 'mission control computer monitors', NOT web checkout pages or TV living rooms; "
-        "'In a single beam of sunlight' -> 'sunbeam dark space', NOT a green forest; "
-        "'For decades' / 'back home' -> anchor to the subject/setting of story_theme, NEVER generic clocks or living rooms).\n"
-        "- NEVER emit isolated ambiguous single words like 'giant', 'back', 'home', or 'tiny'.\n"
-        "- fallback_query MUST be a broader 2 to 3 word thematic backup phrase grounded in story_theme.\n"
+        "- NEVER interpret idioms, transitions, or figurative lines blindly without prev_text / next_text / story_theme context "
+        "(e.g., anchored to story_theme: 'to turn the camera around' -> 'spacecraft camera space'; "
+        "'In a single beam of sunlight' -> 'sunbeam dark space'), and NEVER emit isolated ambiguous single words like 'giant', 'back', 'home', or 'tiny'.\n"
         "- visual_keywords must contain 2 to 4 concrete search words.\n"
         "- Classify EVERY scene with preferred_media_type ('video' or 'real_photo'), targeting ~70-80% 'video' and ~20-30% 'real_photo':\n"
-        "  * Choose 'real_photo' (with prefers_real_photo=true and entity_focus set to the canonical subject) ONLY for specific named people, iconic historical objects/photographs, or unique documentary subjects (e.g., Voyager 1, Carl Sagan, Nikola Tesla, Thomas Edison, Pale Blue Dot, Apollo 11, real satellite maps).\n"
-        "  * For 'real_photo' named entities (people and iconic spacecraft), keep BOTH entity_focus and visual_query clean and entity-first "
-        "(e.g., 'Carl Sagan', 'Nikola Tesla', 'Thomas Edison', 'Voyager 1 spacecraft')—do NOT append extra words like 'portrait studio', 'museum building', 'laboratory vintage', or 'archive' that cause search engines to return buildings or unrelated stock.\n"
-        "  * Choose 'video' (with prefers_real_photo=false) for action, movement, atmosphere, and general concepts (e.g., rocket launching, bustling city traffic, starry night sky, swirling planet, computer screens).\n\n"
+        "  * Choose 'real_photo' (prefers_real_photo=true and clean entity_focus) ONLY for specific named people, iconic historical objects/landmarks, or unique documentary subjects.\n"
+        "  * Keep named entities clean and entity-first (e.g., 'Carl Sagan', 'Nikola Tesla') without tacking on words like 'studio' or 'museum building'.\n"
+        "  * Choose 'video' (prefers_real_photo=false) for action, atmosphere, motion, and general conceptual storytelling.\n\n"
         f"Full transcript:\n{full_transcript}\n\n"
         f"Scenes JSON:\n{json.dumps(scene_payload, ensure_ascii=False)}"
     )
@@ -517,9 +595,9 @@ def _build_sampled_script_overview(
 
 def _build_theme_prompt(script_overview: str, settings: GenerationSettings) -> str:
     return (
-        "You are a documentary & B-roll film director. Read these sampled voiceover lines from across the full video "
-        "and identify ONE concise global story_theme (2 to 4 concrete visual words summarizing the overall topic and setting, "
-        "e.g. 'deep space exploration', 'war of the currents', 'ai robotics breakthrough').\n"
+        "You are an expert B-roll film director analyzing a voiceover script of any genre "
+        "(history, finance, health, true crime, travel, nature, science, biography, business, or tech). "
+        "Identify ONE concise global story_theme (2 to 4 concrete domain words summarizing the overall topic and setting).\n"
         f"Target aspect format: {settings.format}\n"
         "Strict rules:\n"
         "- NEVER include numbers, percentages, magnitudes, or generic filler words like 'percent', 'billion', 'million', "
@@ -544,9 +622,11 @@ def _build_story_chunk_prompt(
             "start_sec": scene.start_sec,
             "end_sec": scene.end_sec,
             "is_hook": scene.is_hook,
+            "prev_text": chunk[i - 1].spoken_line if i > 0 else (context_before or ""),
             "spoken_line": scene.spoken_line,
+            "next_text": chunk[i + 1].spoken_line if i + 1 < len(chunk) else (context_after or ""),
         }
-        for scene in chunk
+        for i, scene in enumerate(chunk)
     ]
     context_lines: list[str] = []
     if context_before:
@@ -556,33 +636,25 @@ def _build_story_chunk_prompt(
     context_block = ("\n" + "\n".join(context_lines) + "\n") if context_lines else "\n"
 
     return (
-        "You are a documentary & B-roll film director generating concrete, theme-locked stock search queries "
-        "for ONE batch of contiguous scenes from a longer video.\n"
-        f"Global story_theme (keep every scene anchored to this): {story_theme}\n"
+        "You are an expert B-roll film director working across ANY script genre "
+        "(history, biography, finance, health, psychology, true crime, travel, nature, science, business, lifestyle, or tech). "
+        "Generate 3 tiered, stock-searchable queries for ONE batch of contiguous scenes using prev_text and next_text.\n"
+        f"Global story_theme (keep every scene anchored to this domain): {story_theme}\n"
         f"Target aspect format: {settings.format}\n"
         f"Pacing profile: {settings.pace}\n"
         f"Hook mode: {settings.hook}"
         f"{context_block}\n"
         "Strict rules:\n"
         "- Return top-level story_theme set to the global story_theme plus one scenes entry for EVERY scene_id in Scenes JSON.\n"
-        "- visual_query MUST be a concrete 2 to 4 word phrase anchored in story_theme and the spoken line "
-        "(e.g. 'Saturn rings deep space', 'Mars rover dusty crater').\n"
-        "- AVOID homonyms that trigger wrong stock footage: for electricity/power scenes, NEVER emit bare 'current' or "
-        "'alternating current' (which returns ocean water currents); use 'electric arc lightning' or 'high voltage electricity'.\n"
-        "- NEVER interpret idioms, transitions, distances, or screens literally without story_theme context "
-        "(e.g., in a space documentary, 'to turn the camera around' -> 'spacecraft camera space', NOT an office desk or laptop; "
-        "'billions of miles away' -> 'deep space stars galaxy', NOT empty desert highways; "
-        "'back to our screens' -> 'mission control computer monitors', NOT web checkout pages or TV living rooms; "
-        "'In a single beam of sunlight' -> 'sunbeam dark space', NOT a green forest; "
-        "'For decades' / 'back home' -> anchor to the subject/setting of story_theme, NEVER generic clocks or living rooms).\n"
+        "- primary_query (visual_query): 2 to 4 word concrete LITERAL subject matching the narration.\n"
+        "- metaphor_query: 2 to 4 word viewer-engaging, stock-friendly VISUAL METAPHOR aligned with the line's emotional or conceptual meaning "
+        "(e.g. 'hourglass sand falling close up', 'person looking out rain window', 'chess pieces strategy board', 'glowing network pathways').\n"
+        "- broad_query (fallback_query): 2 to 3 word high-inventory domain fallback (avoid niche jargon).\n"
+        "- AVOID homonyms that trigger wrong stock footage (e.g. electricity/power scenes must use 'electric arc lightning' or 'high voltage electricity', never bare 'current').\n"
         "- NEVER emit isolated ambiguous single words like 'giant', 'back', 'home', or 'tiny'.\n"
-        "- fallback_query MUST be a broader 2 to 3 word thematic backup phrase grounded in story_theme.\n"
         "- visual_keywords must contain 2 to 4 concrete search words.\n"
-        "- Classify EVERY scene with preferred_media_type ('video' or 'real_photo'), targeting ~70-80% 'video' and ~20-30% 'real_photo':\n"
-        "  * Choose 'real_photo' (with prefers_real_photo=true and entity_focus set to the canonical subject) ONLY for specific named people, iconic historical objects/photographs, or unique documentary subjects (e.g., Voyager 1, Carl Sagan, Nikola Tesla, Thomas Edison, Pale Blue Dot, Apollo 11, real satellite maps).\n"
-        "  * For 'real_photo' named entities (people and iconic spacecraft), keep BOTH entity_focus and visual_query clean and entity-first "
-        "(e.g., 'Carl Sagan', 'Nikola Tesla', 'Thomas Edison', 'Voyager 1 spacecraft')—do NOT append extra words like 'portrait studio', 'museum building', 'laboratory vintage', or 'archive' that cause search engines to return buildings or unrelated stock.\n"
-        "  * Choose 'video' (with prefers_real_photo=false) for action, movement, atmosphere, and general concepts (e.g., rocket launching, bustling city traffic, starry night sky, swirling planet, computer screens).\n\n"
+        "- Classify EVERY scene with preferred_media_type ('video' or 'real_photo'), targeting ~70-80% 'video' and ~20-30% 'real_photo' "
+        "(use 'real_photo' + clean entity_focus ONLY for specific named people, landmarks, or iconic archival subjects).\n\n"
         f"Scenes JSON ({len(chunk)} scenes):\n{json.dumps(scene_payload, ensure_ascii=False)}"
     )
 
@@ -602,7 +674,8 @@ def _apply_ai_items(
     for scene in target_scenes:
         item = items_by_id.get(scene.id)
         fallback_plan = fallback_plans[scene.id]
-        if item and item.visual_query.strip():
+        raw_primary = ((item.primary_query or item.visual_query) if item is not None else "").strip()
+        if item and raw_primary:
             clean_keywords = [
                 " ".join(kw.strip().split())
                 for kw in item.visual_keywords
@@ -612,15 +685,28 @@ def _apply_ai_items(
                 clean_keywords = fallback_plan.visual_keywords
 
             raw_clean_query = _normalize_2_to_4_word_query(
-                " ".join(item.visual_query.strip().split()),
+                " ".join(raw_primary.split()),
                 theme_tokens=theme_tokens,
                 backup_tokens=_tokenize(" ".join(clean_keywords)) or theme_tokens,
             )
-            raw_fallback = " ".join((item.fallback_query or "").strip().split()) or resolved_theme
-            clean_fallback = _normalize_2_to_4_word_query(
-                raw_fallback,
+            raw_broad = (
+                " ".join((item.broad_query or item.fallback_query or "").strip().split())
+                or resolved_theme
+            )
+            clean_broad = _normalize_2_to_4_word_query(
+                raw_broad,
                 theme_tokens=theme_tokens,
                 backup_tokens=theme_tokens,
+            )
+            raw_metaphor = (
+                " ".join((item.metaphor_query or "").strip().split())
+                or fallback_plan.metaphor_query
+                or clean_broad
+            )
+            clean_metaphor = _normalize_2_to_4_word_query(
+                raw_metaphor,
+                theme_tokens=theme_tokens,
+                backup_tokens=_tokenize(" ".join(clean_keywords)) or theme_tokens,
             )
 
             if item.preferred_media_type in ("video", "real_photo"):
@@ -651,12 +737,20 @@ def _apply_ai_items(
                     prefers_photo=False,
                 )
             )
+            sanitized_metaphor = _sanitize_video_query(
+                clean_metaphor,
+                spoken_line=scene.spoken_line,
+                story_theme=resolved_theme,
+                prefers_photo=False,
+            )
             resolved[scene.id] = SceneVisualPlan(
                 scene_id=scene.id,
                 visual_query=clean_query,
                 visual_keywords=clean_keywords,
                 source="gemini",
-                fallback_query=clean_fallback,
+                metaphor_query=sanitized_metaphor,
+                broad_query=clean_broad,
+                fallback_query=clean_broad,
                 preferred_media_type=resolved_media_type,
                 prefers_real_photo=prefers_photo,
                 entity_focus=entity_focus,
@@ -1041,4 +1135,148 @@ class StoryService:
             )
         finally:
             session.set_wait_callbacks(prev_on_wait, prev_on_resume)
+
+    async def reroll_scene_queries(
+        self,
+        target_scenes: list[PacedScene],
+        all_scenes: list[PacedScene],
+        *,
+        story_theme: Optional[str],
+        settings: GenerationSettings,
+        stored_settings: StoredSettings,
+        existing_queries: Optional[dict[str, str]] = None,
+        router_session: Optional[LLMRouterSession] = None,
+    ) -> StoryUnderstandingResult:
+        """Regenerate fresh primary, metaphor, and broad queries only for flagged scenes."""
+        full_transcript = " ".join(s.spoken_line for s in all_scenes if s.spoken_line).strip()
+        fallback_all, inferred_theme = extract_local_visual_queries(full_transcript, all_scenes)
+        resolved_theme = (story_theme or "").strip() or inferred_theme
+        theme_tokens = _tokenize(resolved_theme)
+
+        fallback_targets: dict[str, SceneVisualPlan] = {}
+        for sc in target_scenes:
+            fb = fallback_all.get(sc.id)
+            if fb is None:
+                _, local_fb = extract_local_visual_queries(sc.spoken_line, [sc])
+                fb = SceneVisualPlan(
+                    scene_id=sc.id,
+                    visual_query=_normalize_2_to_4_word_query(
+                        resolved_theme or sc.spoken_line,
+                        theme_tokens=theme_tokens,
+                        backup_tokens=_tokenize(sc.spoken_line) or ["cinematic", "scene"],
+                    ),
+                    visual_keywords=_tokenize(sc.spoken_line)[:4],
+                    source="fallback",
+                    metaphor_query=local_fb,
+                    broad_query=resolved_theme or "cinematic landscape",
+                )
+            prev_q = (existing_queries or {}).get(sc.id, "").strip().lower()
+            # When locally re-rolling, promote metaphor or alternate keywords if literal previously failed.
+            if prev_q and fb.visual_query.lower() == prev_q and fb.metaphor_query:
+                fallback_targets[sc.id] = SceneVisualPlan(
+                    scene_id=fb.scene_id,
+                    visual_query=fb.metaphor_query,
+                    visual_keywords=fb.visual_keywords,
+                    source="fallback",
+                    metaphor_query=fb.visual_query,
+                    broad_query=fb.broad_query or fb.fallback_query,
+                    fallback_query=fb.fallback_query or fb.broad_query,
+                    prefers_real_photo=fb.prefers_real_photo,
+                    entity_focus=fb.entity_focus,
+                    preferred_media_type=fb.preferred_media_type,
+                )
+            else:
+                fallback_targets[sc.id] = fb
+
+        if not target_scenes:
+            return StoryUnderstandingResult(
+                plans_by_scene_id={},
+                story_theme=resolved_theme,
+                story_engine="local_fallback",
+                gemini_model=None,
+                warnings=[],
+            )
+
+        session = router_session or self._llm_router.new_session(stored_settings)
+        if not session.has_usable_text_slots():
+            return StoryUnderstandingResult(
+                plans_by_scene_id=fallback_targets,
+                story_theme=resolved_theme,
+                story_engine="local_fallback",
+                gemini_model=None,
+                warnings=[
+                    "AI provider slot is not configured; rotated local visual/metaphor queries for weak scenes."
+                ],
+            )
+
+        index_by_id = {s.id: idx for idx, s in enumerate(all_scenes)}
+        pending_chunks: deque[list[PacedScene]] = deque(
+            target_scenes[i : i + 16] for i in range(0, len(target_scenes), 16)
+        )
+        resolved: dict[str, SceneVisualPlan] = {}
+        matched_count = 0
+        last_provider_name = "gemini"
+        last_used_model: Optional[str] = None
+
+        while pending_chunks:
+            chunk = pending_chunks.popleft()
+            payload_items = []
+            for sc in chunk:
+                pos = index_by_id.get(sc.id, sc.index)
+                prev_line = all_scenes[pos - 1].spoken_line if pos > 0 else ""
+                next_line = all_scenes[pos + 1].spoken_line if pos + 1 < len(all_scenes) else ""
+                payload_items.append(
+                    {
+                        "scene_id": sc.id,
+                        "prev_text": prev_line,
+                        "spoken_line": sc.spoken_line,
+                        "next_text": next_line,
+                        "previous_failed_query": (existing_queries or {}).get(sc.id, ""),
+                    }
+                )
+            reroll_prompt = (
+                "You are an expert B-roll film director fixing flagged/low-confidence scenes for an existing video across any genre.\n"
+                f"Global story_theme: {resolved_theme}\n"
+                f"Target format: {settings.format}\n"
+                "The previous_failed_query failed to find a strong visual match. Generate FRESH, concrete, stock-searchable alternatives:\n"
+                "- primary_query (visual_query): a new 2 to 4 word concrete literal angle matching spoken_line.\n"
+                "- metaphor_query: a vivid, stock-friendly 2 to 4 word conceptual/emotional metaphor.\n"
+                "- broad_query (fallback_query): a 2 to 3 word high-inventory domain fallback.\n"
+                "- Do NOT repeat previous_failed_query verbatim.\n\n"
+                f"Scenes JSON:\n{json.dumps(payload_items, ensure_ascii=False)}"
+            )
+            try:
+                batch, _slot_id, provider_name, used_model = await session.generate_json(
+                    prompt=reroll_prompt,
+                    response_model=StoryQueryBatch,
+                    system_instruction="Return valid JSON matching StoryQueryBatch with fresh concrete & metaphorical B-roll queries.",
+                )
+                last_provider_name = provider_name
+                last_used_model = used_model
+                chunk_res, chunk_matched, _ = _apply_ai_items(
+                    items_by_id={item.scene_id: item for item in batch.scenes},
+                    target_scenes=chunk,
+                    resolved_theme=resolved_theme,
+                    theme_tokens=theme_tokens,
+                    fallback_plans=fallback_targets,
+                )
+                resolved.update(chunk_res)
+                matched_count += chunk_matched
+            except Exception as exc:
+                for sc in chunk:
+                    resolved[sc.id] = fallback_targets[sc.id]
+                session.warnings.append(f"Weak-scene AI reroll fell back locally for batch ({exc}).")
+
+        model_label = (
+            last_used_model
+            if not last_used_model or last_provider_name == "gemini"
+            else f"{last_provider_name}:{last_used_model}"
+        )
+        return StoryUnderstandingResult(
+            plans_by_scene_id=resolved,
+            story_theme=resolved_theme,
+            story_engine="gemini" if matched_count > 0 else "local_fallback",
+            gemini_model=model_label if matched_count > 0 else None,
+            warnings=list(dict.fromkeys(session.warnings)),
+        )
 

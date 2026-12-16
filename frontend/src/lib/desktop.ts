@@ -23,7 +23,7 @@ export interface DesktopUpdateHandle {
   ) => Promise<void>;
 }
 
-const DEFAULT_APP_VERSION = "1.0.1";
+const DEFAULT_APP_VERSION = "1.0.2";
 
 let runtimeApiBaseUrl = "";
 let cachedLogsDir: string | null = null;

@@ -72,6 +72,8 @@ def normalize_commercial_license(
         return "Pexels License"
     if "pixabay" in lowered:
         return "Pixabay Content License"
+    if "unsplash" in lowered:
+        return "Unsplash License"
 
     if _CC0_RE.search(combined):
         return "CC0 1.0"

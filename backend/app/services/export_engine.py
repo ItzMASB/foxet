@@ -76,6 +76,7 @@ class ExportManager:
         http_client: Optional[httpx.AsyncClient] = None,
         probe_fn: Optional[Callable[[], FFmpegHealthReport]] = None,
         benchmark_fn: Optional[Callable[[AppConfig, FFmpegHealthReport], EncoderBenchmarkResult]] = None,
+        media_library: Optional[object] = None,
     ) -> None:
         self._config = config
         self._project_store = project_store
@@ -83,6 +84,7 @@ class ExportManager:
         self._http_client = http_client
         self._probe_fn = probe_fn or probe_ffmpeg_health
         self._benchmark_fn = benchmark_fn or benchmark_h264_encoders
+        self._media_library = media_library
         self._cached_health: Optional[FFmpegHealthReport] = None
         self._active_by_project: dict[str, str] = {}
         self._export_projects: dict[str, str] = {}
@@ -402,6 +404,38 @@ class ExportManager:
                 used_clips_by_scene_id[scene.id] = outcome.used_clip
                 if outcome.real_clip_rendered:
                     rendered_real_clips += 1
+                    if (
+                        self._media_library is not None
+                        and outcome.used_clip is not None
+                        and outcome.downloaded_path is not None
+                    ):
+                        src_type = (
+                            "user_uploaded"
+                            if outcome.used_clip.provider == "local"
+                            else (
+                                "custom_selected"
+                                if scene.visual_query_source == "user_edited"
+                                else "ai_verified"
+                            )
+                        )
+                        clip_score = float(
+                            scene.match_score
+                            if scene.match_score is not None
+                            else outcome.used_clip.match_score
+                        )
+                        try:
+                            await asyncio.to_thread(
+                                self._media_library.cache_and_register_export_asset,
+                                project_id=timeline.project.id,
+                                source_file=outcome.downloaded_path,
+                                clip=outcome.used_clip,
+                                scene_query=scene.visual_query,
+                                story_theme=timeline.metadata.story_theme,
+                                match_score=clip_score,
+                                source_type=src_type,
+                            )
+                        except Exception as lib_exc:
+                            logger.debug("Media library indexing skipped for %s: %s", scene.id, lib_exc)
                 if outcome.used_black_filler:
                     filler_scene_ids.add(scene.id)
                     status.black_filler_count += 1
