@@ -58,6 +58,9 @@ for pkg in (
     hiddenimports.extend(pkg_hidden)
 
 hiddenimports.extend(collect_submodules("app"))
+hiddenimports.extend(collect_submodules("google.genai"))
+hiddenimports.extend(collect_submodules("uvicorn"))
+hiddenimports.extend(collect_submodules("starlette"))
 datas.extend(collect_data_files("uvicorn"))
 datas.extend(collect_data_files("fastapi"))
 

@@ -7,6 +7,7 @@ import io
 import json
 import logging
 import subprocess
+import sys
 import time
 import zipfile
 from datetime import datetime, timezone
@@ -517,8 +518,8 @@ def test_upload_local_clip_image_video_validation_serving_and_export(tmp_path: P
 def test_resolve_ffmpeg_binaries_prefers_foxet_bin_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fake_bin = tmp_path / "bundled_bin"
     fake_bin.mkdir(parents=True)
-    fake_ffmpeg = fake_bin / ("ffmpeg.exe" if Path("C:/").exists() else "ffmpeg")
-    fake_ffprobe = fake_bin / ("ffprobe.exe" if Path("C:/").exists() else "ffprobe")
+    fake_ffmpeg = fake_bin / ("ffmpeg.exe" if sys.platform == "win32" else "ffmpeg")
+    fake_ffprobe = fake_bin / ("ffprobe.exe" if sys.platform == "win32" else "ffprobe")
     fake_ffmpeg.write_text("", encoding="utf-8")
     fake_ffprobe.write_text("", encoding="utf-8")
 

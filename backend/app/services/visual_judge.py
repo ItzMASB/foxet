@@ -8,14 +8,14 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Protocol
-from urllib.parse import unquote, urlparse
+from urllib.parse import urlparse
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.config import FOXET_USER_AGENT
 from app.models.timeline import MediaClip, VideoFormat, VisualScoringMode
-from app.services.http_client import create_ipv4_async_client
+from app.services.http_client import create_ipv4_async_client, file_uri_to_path
 from app.services.llm_router import LLMRouterSession, VisionImageInput
 from app.services.pacing import PacedScene
 from app.services.photo_providers import is_non_photo_or_artwork, scene_requests_artwork
@@ -364,7 +364,7 @@ async def _load_image_bytes(
         return None
     parsed = urlparse(url)
     if parsed.scheme == "file":
-        path = Path(unquote(parsed.path))
+        path = file_uri_to_path(url)
         if path.exists():
             return path.read_bytes()
         return None

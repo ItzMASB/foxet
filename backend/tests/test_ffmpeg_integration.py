@@ -33,15 +33,17 @@ from app.services.ffmpeg_probe import (
     benchmark_h264_encoders,
     build_subprocess_kwargs,
     probe_ffmpeg_health,
+    resolve_ffmpeg_binaries,
 )
 from app.storage.project_store import ProjectStore
 from tests.conftest import make_silent_wav_bytes
 
 
 def _ffprobe_stream_info(clip_path: Path) -> tuple[str, int, int, float]:
+    _, ffprobe_bin = resolve_ffmpeg_binaries()
     out = subprocess.check_output(
         [
-            "ffprobe",
+            ffprobe_bin or "ffprobe",
             "-v",
             "error",
             "-select_streams",
@@ -55,6 +57,7 @@ def _ffprobe_stream_info(clip_path: Path) -> tuple[str, int, int, float]:
             str(clip_path),
         ],
         text=True,
+        **build_subprocess_kwargs(),
     )
     parsed = json.loads(out)
     stream = parsed["streams"][0]
@@ -68,9 +71,10 @@ def _ffprobe_stream_info(clip_path: Path) -> tuple[str, int, int, float]:
 
 
 def _generate_synthetic_video(path: Path, *, width: int = 320, height: int = 240, duration: float = 3.0) -> Path:
+    ffmpeg_bin, _ = resolve_ffmpeg_binaries()
     subprocess.run(
         [
-            "ffmpeg",
+            ffmpeg_bin or "ffmpeg",
             "-y",
             "-hide_banner",
             "-loglevel",
@@ -88,14 +92,16 @@ def _generate_synthetic_video(path: Path, *, width: int = 320, height: int = 240
             str(path),
         ],
         check=True,
+        **build_subprocess_kwargs(),
     )
     return path
 
 
 def _generate_synthetic_image(path: Path, *, width: int = 640, height: int = 480) -> Path:
+    ffmpeg_bin, _ = resolve_ffmpeg_binaries()
     subprocess.run(
         [
-            "ffmpeg",
+            ffmpeg_bin or "ffmpeg",
             "-y",
             "-hide_banner",
             "-loglevel",
@@ -109,6 +115,7 @@ def _generate_synthetic_image(path: Path, *, width: int = 640, height: int = 480
             str(path),
         ],
         check=True,
+        **build_subprocess_kwargs(),
     )
     return path
 

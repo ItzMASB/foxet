@@ -23,7 +23,7 @@ from app.services.ffmpeg_probe import (
     build_subprocess_kwargs,
     encoder_quality_args,
 )
-from app.services.http_client import create_ipv4_async_client
+from app.services.http_client import create_ipv4_async_client, file_uri_to_path
 
 RESOLUTION_TABLE: dict[VideoFormat, dict[ResolutionPreset, tuple[int, int]]] = {
     "16:9": {
@@ -168,7 +168,7 @@ async def download_asset(
         return dest_path
 
     if parsed.scheme == "file":
-        src_path = Path(unquote(parsed.path))
+        src_path = file_uri_to_path(url)
         if not src_path.exists():
             raise FileNotFoundError(f"Local media asset not found: {src_path}")
         await asyncio.to_thread(shutil.copyfile, src_path, dest_path)
@@ -233,12 +233,18 @@ async def _run_tracked_subprocess(
             )
             if cancel_wait in done and cancel_event.is_set():
                 if proc.returncode is None:
-                    proc.terminate()
+                    try:
+                        proc.terminate()
+                    except (ProcessLookupError, OSError):
+                        pass
                     try:
                         await asyncio.wait_for(proc.wait(), timeout=2.0)
                     except asyncio.TimeoutError:
-                        proc.kill()
-                        await proc.wait()
+                        try:
+                            proc.kill()
+                            await proc.wait()
+                        except (ProcessLookupError, OSError):
+                            pass
                 comm_task.cancel()
                 try:
                     await comm_task
@@ -528,7 +534,10 @@ async def render_scene_clip(
 
         for attempt_idx, (asset_url, as_image, enforce_thumb_hd, attempt_label) in enumerate(url_attempts):
             parsed = urlparse(asset_url)
-            raw_ext = Path(unquote(parsed.path)).suffix or (".jpg" if as_image else ".mp4")
+            raw_ext = (
+                (file_uri_to_path(asset_url).suffix if parsed.scheme == "file" else Path(unquote(parsed.path)).suffix)
+                or (".jpg" if as_image else ".mp4")
+            )
             raw_download_path = work_dir / f"{scene.id}_cand{candidate_idx}_{attempt_idx}{raw_ext}"
             prep_png_path = work_dir / f"{scene.id}_cand{candidate_idx}_{attempt_idx}_prep.png"
 

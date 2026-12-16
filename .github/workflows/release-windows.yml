@@ -48,6 +48,11 @@ jobs:
           Get-ChildItem -Path "src-tauri/resources/bin" -Exclude ".gitkeep" | Remove-Item -Recurse -Force
           Copy-Item $ffmpegExe.FullName -Destination "src-tauri/resources/bin/ffmpeg.exe" -Force
           Copy-Item $ffprobeExe.FullName -Destination "src-tauri/resources/bin/ffprobe.exe" -Force
+          $binDir = (Resolve-Path "src-tauri/resources/bin").Path
+          $binDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "FOXET_BIN_DIR=$binDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          & "$binDir\ffmpeg.exe" -version | Select-Object -First 1
+          & "$binDir\ffprobe.exe" -version | Select-Object -First 1
 
       - name: Run backend pytest suite
         working-directory: backend
@@ -80,6 +85,7 @@ jobs:
           if (-not (Test-Path "src-tauri/resources/backend/foxet-backend.exe")) {
             throw "Expected PyInstaller output src-tauri/resources/backend/foxet-backend.exe not found."
           }
+          & "src-tauri/resources/backend/foxet-backend.exe" --help | Out-Null
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -126,7 +132,8 @@ jobs:
               "v$version"
             }
             $signature = (Get-Content $sigFile.FullName -Raw).Trim()
-            $downloadUrl = "https://github.com/$($env:GITHUB_REPOSITORY)/releases/download/$tag/$($installer.Name)"
+            $encodedInstallerName = [uri]::EscapeDataString($installer.Name)
+            $downloadUrl = "https://github.com/$($env:GITHUB_REPOSITORY)/releases/download/$tag/$encodedInstallerName"
             $manifest = @{
               version   = $version
               notes     = "Foxet $tag desktop release"

@@ -36,7 +36,12 @@ from app.models.timeline import (
     TimelineMetadata,
 )
 from app.services.coverr_provider import CoverrQuotaExceededError, normalize_coverr_results, search_coverr
-from app.services.ffmpeg_probe import EncoderSession, probe_ffmpeg_health
+from app.services.ffmpeg_probe import (
+    EncoderSession,
+    build_subprocess_kwargs,
+    probe_ffmpeg_health,
+    resolve_ffmpeg_binaries,
+)
 from app.services.llm_router import LLMRouter, VisionImageInput
 from app.services.media_cutter import (
     _build_image_command,
@@ -63,9 +68,10 @@ REPO_SCHEMA_PATH = Path(__file__).resolve().parents[2] / "schemas" / "timeline.s
 
 
 def _ffprobe_info(clip_path: Path) -> tuple[str, str, int, int, float]:
+    _, ffprobe_bin = resolve_ffmpeg_binaries()
     out = subprocess.check_output(
         [
-            "ffprobe",
+            ffprobe_bin or "ffprobe",
             "-v",
             "error",
             "-select_streams",
@@ -79,6 +85,7 @@ def _ffprobe_info(clip_path: Path) -> tuple[str, str, int, int, float]:
             str(clip_path),
         ],
         text=True,
+        **build_subprocess_kwargs(),
     )
     parsed = json.loads(out)
     stream = parsed["streams"][0]
@@ -413,14 +420,16 @@ async def test_coverr_search_filters_429_pause_and_refresh_credits(
 
     # End-to-end export refreshes expired Coverr signed download URL via ?urls=true and writes Coverr notice to CREDITS.txt.
     fresh_video = tmp_path / "fresh_coverr.mp4"
+    ffmpeg_bin, _ = resolve_ffmpeg_binaries()
     subprocess.run(
         [
-            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            ffmpeg_bin or "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
             "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=2.0",
             "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
             str(fresh_video),
         ],
         check=True,
+        **build_subprocess_kwargs(),
     )
     video_bytes = fresh_video.read_bytes()
 

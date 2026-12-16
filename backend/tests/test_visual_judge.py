@@ -216,3 +216,31 @@ async def test_priority_assignment_gives_hook_scenes_first_pick_and_no_repeats()
     assert hook_clip.id == "coverr:9001"
     assert other_clip.id == "coverr:9002"
     assert hook_clip.id != other_clip.id
+
+
+def test_file_uri_to_path_windows_and_posix() -> None:
+    from app.services.http_client import file_uri_to_path
+
+    win_thumb = file_uri_to_path(
+        "file:///C:/Users/runneradmin/AppData/Local/Temp/thumb.png"
+    )
+    assert str(win_thumb).startswith("C:")
+    assert not str(win_thumb).startswith("/")
+    assert win_thumb.name == "thumb.png"
+
+    win_spaces = file_uri_to_path("file:///C:/My%20Videos/clip%201.mp4")
+    assert str(win_spaces).startswith("C:")
+    assert not str(win_spaces).startswith("/")
+    assert "My Videos" in str(win_spaces)
+    assert win_spaces.name == "clip 1.mp4"
+
+    win_localhost = file_uri_to_path("file://localhost/D:/Media/shot.jpg")
+    assert str(win_localhost).startswith("D:")
+    assert not str(win_localhost).startswith("/")
+    assert win_localhost.name == "shot.jpg"
+
+    posix_path = file_uri_to_path("file:///tmp/my%20folder/thumb.png")
+    assert str(posix_path) == "/tmp/my folder/thumb.png"
+
+    with pytest.raises(ValueError):
+        file_uri_to_path("https://example.com/a.png")

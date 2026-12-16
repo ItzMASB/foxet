@@ -212,7 +212,7 @@ class ExportManager:
         if proc is not None and proc.returncode is None:
             try:
                 proc.terminate()
-            except ProcessLookupError:
+            except (ProcessLookupError, OSError):
                 pass
 
         status.status = "cancelled"
