@@ -14,7 +14,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Literal, Optional
 
 from app.config import (
     BENCHMARK_CACHE_TTL_SECONDS,
@@ -106,11 +106,13 @@ def _parse_h264_encoders(encoders_stdout: str) -> list[str]:
     return found
 
 
-def encoder_quality_args(encoder: str) -> list[str]:
+def encoder_quality_args(encoder: str, *, minimal: bool = False) -> list[str]:
     """Return sensible fast encoding options per H.264 encoder."""
     if encoder == "libx264":
         return ["-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p"]
     if encoder == "h264_nvenc":
+        if minimal:
+            return ["-preset", "p4", "-cq", "21", "-pix_fmt", "yuv420p"]
         return [
             "-preset",
             "p4",
@@ -136,6 +138,32 @@ def encoder_quality_args(encoder: str) -> list[str]:
     return ["-pix_fmt", "yuv420p"]
 
 
+def nvenc_minimal_quality_args() -> list[str]:
+    """Return the minimal broadly compatible NVENC profile before dropping to CPU libx264."""
+    return encoder_quality_args("h264_nvenc", minimal=True)
+
+
+def encoder_arg_profiles(encoder: str) -> list[tuple[str, list[str]]]:
+    """Return prioritized (profile_name, quality_args) tiers for an encoder."""
+    if encoder == "h264_nvenc":
+        return [
+            ("turing_hq", encoder_quality_args("h264_nvenc", minimal=False)),
+            ("minimal", encoder_quality_args("h264_nvenc", minimal=True)),
+        ]
+    return [("default", encoder_quality_args(encoder))]
+
+
+def summarize_ffmpeg_stderr(stderr_or_stdout: str, *, max_len: int = 320) -> str:
+    """Collapse multiline FFmpeg stderr keeping the trailing diagnostic lines."""
+    lines = [" ".join(line.split()) for line in (stderr_or_stdout or "").splitlines() if line.strip()]
+    if not lines:
+        return "no stderr output"
+    joined = " | ".join(lines[-4:])
+    if len(joined) > max_len:
+        return joined[-max_len:]
+    return joined
+
+
 def resolve_export_max_workers(
     primary_encoder: str,
     *,
@@ -155,6 +183,7 @@ def _default_run_subprocess(
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         cmd,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -237,6 +266,7 @@ def probe_ffmpeg_health(
         base_cmd = [
             resolved_ffmpeg,
             "-y",
+            "-nostdin",
             "-hide_banner",
             "-loglevel",
             "error",
@@ -347,15 +377,17 @@ def benchmark_h264_encoders(
     *,
     force: bool = False,
     timeout_sec: float = 20.0,
+    run_fn: Optional[Callable[..., subprocess.CompletedProcess[str]]] = None,
 ) -> EncoderBenchmarkResult:
-    """Benchmark available H.264 encoders on a 3s synthetic workload and cache for 7 days."""
+    """Benchmark available H.264 encoders on a 3s synthetic workload (two-tier NVENC) and cache for 7 days."""
     if not health.available or not health.ffmpeg_path:
         raise RuntimeError(f"Cannot benchmark encoders when FFmpeg is unavailable: {health.diagnostics}")
 
+    runner = run_fn or _default_run_subprocess
     ffmpeg_version = health.version or "unknown"
     cpu_sig = cpu_signature()
     enc_sig = ",".join(sorted(health.available_h264_encoders))
-    cache_key = f"v3|{ffmpeg_version}|{cpu_sig}|threads1={health.safe_single_thread}|enc={enc_sig}"
+    cache_key = f"v4|{ffmpeg_version}|{cpu_sig}|threads1={health.safe_single_thread}|enc={enc_sig}"
     now = datetime.now(timezone.utc)
 
     if not force and config.ffmpeg_cache_file.exists():
@@ -377,48 +409,88 @@ def benchmark_h264_encoders(
         candidates = ["libx264"]
 
     rankings: list[EncoderBenchmarkEntry] = []
+    encoder_errors: dict[str, str] = {}
+    nvenc_profile: Optional[Literal["turing_hq", "minimal"]] = None
+
     with tempfile.TemporaryDirectory(prefix="foxet_bench_") as tmp_dir:
         for encoder in candidates:
-            out_file = Path(tmp_dir) / f"bench_{encoder}.mp4"
-            cmd = [
-                health.ffmpeg_path,
-                "-y",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc2=size=1280x720:rate=30:duration=3",
-                "-c:v",
-                encoder,
-                *encoder_quality_args(encoder),
-            ]
-            if health.safe_single_thread:
-                cmd.extend(["-threads", "1"])
-            cmd.append(str(out_file))
+            turing_fail_reason: Optional[str] = None
+            last_err: Optional[str] = None
+            encoder_succeeded = False
 
-            t0 = time.perf_counter()
-            try:
-                proc = _default_run_subprocess(cmd, timeout=timeout_sec, low_priority=False)
-            except Exception:
-                continue
-            elapsed = max(0.001, time.perf_counter() - t0)
-            if proc.returncode != 0 or not out_file.exists() or out_file.stat().st_size == 0:
-                continue
+            for profile_name, quality_args in encoder_arg_profiles(encoder):
+                out_file = Path(tmp_dir) / f"bench_{encoder}_{profile_name}.mp4"
+                cmd = [
+                    health.ffmpeg_path,
+                    "-y",
+                    "-nostdin",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=1280x720:rate=30:duration=3",
+                    "-c:v",
+                    encoder,
+                    *quality_args,
+                ]
+                if health.safe_single_thread:
+                    cmd.extend(["-threads", "1"])
+                cmd.append(str(out_file))
 
-            is_hw = encoder in HARDWARE_ENCODERS
-            clips_per_sec = round(1.0 / elapsed, 4)
-            effective_score = round(clips_per_sec * (1.35 if is_hw else 1.0), 4)
-            rankings.append(
-                EncoderBenchmarkEntry(
-                    encoder=encoder,
-                    is_hardware=is_hw,
-                    clips_per_sec=clips_per_sec,
-                    effective_score=effective_score,
-                    elapsed_sec=round(elapsed, 4),
-                )
-            )
+                t0 = time.perf_counter()
+                try:
+                    proc = runner(cmd, timeout=timeout_sec, low_priority=False)
+                except subprocess.TimeoutExpired:
+                    err_text = f"benchmark timed out after {timeout_sec:.1f}s"
+                    proc = None
+                except Exception as exc:
+                    err_text = summarize_ffmpeg_stderr(str(exc))
+                    proc = None
+                else:
+                    elapsed = max(0.001, time.perf_counter() - t0)
+                    file_ok = run_fn is not None or (out_file.exists() and out_file.stat().st_size > 0)
+                    if proc.returncode == 0 and file_ok:
+                        is_hw = encoder in HARDWARE_ENCODERS
+                        clips_per_sec = round(1.0 / elapsed, 4)
+                        effective_score = round(clips_per_sec * (1.35 if is_hw else 1.0), 4)
+                        rankings.append(
+                            EncoderBenchmarkEntry(
+                                encoder=encoder,
+                                is_hardware=is_hw,
+                                clips_per_sec=clips_per_sec,
+                                effective_score=effective_score,
+                                elapsed_sec=round(elapsed, 4),
+                            )
+                        )
+                        if encoder == "h264_nvenc":
+                            nvenc_profile = "minimal" if profile_name == "minimal" else "turing_hq"
+                        encoder_succeeded = True
+                        break
+                    err_text = summarize_ffmpeg_stderr(
+                        (proc.stderr or proc.stdout or f"exit code {proc.returncode}")
+                    )
+
+                if encoder == "h264_nvenc" and profile_name == "turing_hq":
+                    turing_fail_reason = err_text
+                else:
+                    last_err = err_text
+
+            if encoder == "h264_nvenc":
+                if encoder_succeeded and nvenc_profile == "minimal" and turing_fail_reason:
+                    encoder_errors["h264_nvenc_turing_hq"] = (
+                        f"Turing full flags failed ({turing_fail_reason}); fell back to minimal NVENC profile."
+                    )
+                elif not encoder_succeeded:
+                    if turing_fail_reason and last_err:
+                        encoder_errors["h264_nvenc"] = (
+                            f"turing_hq: {turing_fail_reason}; minimal: {last_err}"
+                        )
+                    else:
+                        encoder_errors["h264_nvenc"] = last_err or turing_fail_reason or "unknown error"
+            elif not encoder_succeeded and last_err:
+                encoder_errors[encoder] = last_err
 
     rankings.sort(key=lambda item: (item.effective_score, item.clips_per_sec), reverse=True)
     ranked_encoders = [entry.encoder for entry in rankings]
@@ -438,27 +510,55 @@ def benchmark_h264_encoders(
         expires_at=expires_at,
         rankings=rankings,
         ranked_encoders=ranked_encoders,
+        nvenc_profile=nvenc_profile,
+        encoder_errors=encoder_errors,
     )
     _atomic_write_json(config.ffmpeg_cache_file, result.model_dump(mode="json"))
     return result
 
 
 class EncoderSession:
-    """Thread-safe tracker for per-export encoder failures, dropping failing encoders after 2 strikes and keeping libx264 last."""
+    """Thread-safe tracker for per-export encoder failures, two-tier NVENC fallback, and libx264 last resort."""
 
-    def __init__(self, ranked_encoders: list[str], max_failures_before_drop: int = 2) -> None:
+    def __init__(
+        self,
+        ranked_encoders: list[str],
+        max_failures_before_drop: int = 2,
+        *,
+        nvenc_minimal: bool = False,
+    ) -> None:
         ordered = list(dict.fromkeys(ranked_encoders))
         if "libx264" not in ordered:
             ordered.append("libx264")
         self._ranked_encoders = ordered
         self._max_failures = max(1, max_failures_before_drop)
         self._lock = threading.Lock()
+        self._nvenc_minimal = bool(nvenc_minimal)
         self.failures: dict[str, int] = {}
         self.dropped: list[str] = []
+        self.last_errors: dict[str, str] = {}
+        self.fallback_reasons: list[str] = []
 
     @property
     def ranked_encoders(self) -> list[str]:
         return list(self._ranked_encoders)
+
+    def uses_nvenc_minimal(self) -> bool:
+        with self._lock:
+            return self._nvenc_minimal
+
+    def mark_nvenc_minimal(self, reason: str) -> None:
+        """Switch h264_nvenc to minimal compatible flags without burning a failure strike."""
+        clean_reason = summarize_ffmpeg_stderr(reason)
+        msg = (
+            f"h264_nvenc full Turing flags failed ({clean_reason}); "
+            "switched to minimal compatible NVENC profile."
+        )
+        with self._lock:
+            self._nvenc_minimal = True
+            self.last_errors["h264_nvenc_turing_hq"] = clean_reason
+            if msg not in self.fallback_reasons:
+                self.fallback_reasons.append(msg)
 
     def candidates_for_clip(self) -> list[str]:
         """Return active encoders in priority order, always preserving libx264 as last resort."""
@@ -472,9 +572,11 @@ class EncoderSession:
                 active.append("libx264")
             return active
 
-    def record_failure(self, encoder: str) -> bool:
+    def record_failure(self, encoder: str, reason: Optional[str] = None) -> bool:
         """Record an encoder failure; returns True if the encoder was dropped for the session."""
         with self._lock:
+            if reason:
+                self.last_errors[encoder] = summarize_ffmpeg_stderr(reason)
             count = self.failures.get(encoder, 0) + 1
             self.failures[encoder] = count
             if (
@@ -483,6 +585,13 @@ class EncoderSession:
                 and encoder not in self.dropped
             ):
                 self.dropped.append(encoder)
+                last_err = self.last_errors.get(encoder, "unknown error")
+                msg = (
+                    f"{encoder} dropped after {count} failure(s) "
+                    f"(last error: {last_err}); falling back to libx264."
+                )
+                if msg not in self.fallback_reasons:
+                    self.fallback_reasons.append(msg)
                 return True
             return False
 
@@ -490,3 +599,8 @@ class EncoderSession:
         """Return a thread-safe snapshot of (failures, dropped)."""
         with self._lock:
             return dict(self.failures), list(self.dropped)
+
+    def snapshot_fallback_reasons(self) -> list[str]:
+        """Return a thread-safe snapshot of recorded NVENC/encoder fallback reasons."""
+        with self._lock:
+            return list(self.fallback_reasons)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import shutil
 from dataclasses import dataclass
@@ -22,8 +23,17 @@ from app.services.ffmpeg_probe import (
     EncoderSession,
     build_subprocess_kwargs,
     encoder_quality_args,
+    summarize_ffmpeg_stderr,
 )
 from app.services.http_client import create_ipv4_async_client, file_uri_to_path
+
+logger = logging.getLogger("foxet.media_cutter")
+
+DEFAULT_MIN_CLIP_TIMEOUT_SEC = 90.0
+DEFAULT_MAX_CLIP_TIMEOUT_SEC = 180.0
+DEFAULT_FFPROBE_TIMEOUT_SEC = 30.0
+DEFAULT_DOWNLOAD_TIMEOUT_SEC = 90.0
+_SAFE_EXT_RE = re.compile(r"^\.[a-z0-9]{1,7}$")
 
 RESOLUTION_TABLE: dict[VideoFormat, dict[ResolutionPreset, tuple[int, int]]] = {
     "16:9": {
@@ -52,6 +62,35 @@ KEN_BURNS_UPSCALE_DIMENSIONS: dict[VideoFormat, tuple[int, int]] = {
 
 class ExportCancelledError(asyncio.CancelledError):
     """Raised when an active export is cancelled mid-render."""
+
+
+class FFmpegTimeoutError(TimeoutError):
+    """Raised when a single FFmpeg or FFprobe subprocess exceeds its hard timeout."""
+
+    def __init__(self, message: str, *, timeout_sec: float) -> None:
+        super().__init__(message)
+        self.timeout_sec = timeout_sec
+
+
+def compute_clip_timeout_sec(
+    scene_duration_sec: float,
+    *,
+    override_sec: Optional[float] = None,
+) -> float:
+    """Compute a bounded per-clip FFmpeg timeout (90s–180s by default)."""
+    if override_sec is not None and override_sec > 0:
+        return float(override_sec)
+    return min(
+        DEFAULT_MAX_CLIP_TIMEOUT_SEC,
+        max(DEFAULT_MIN_CLIP_TIMEOUT_SEC, float(scene_duration_sec) * 8.0),
+    )
+
+
+def _sanitize_ext(raw_ext: str, *, default_ext: str) -> str:
+    cleaned = (raw_ext or "").strip().lower()
+    if _SAFE_EXT_RE.fullmatch(cleaned):
+        return cleaned
+    return default_ext
 
 
 @dataclass(frozen=True)
@@ -229,12 +268,14 @@ async def _run_tracked_subprocess(
     low_priority: bool,
     cancel_event: Optional[asyncio.Event] = None,
     register_process: Optional[Callable[[Optional[asyncio.subprocess.Process]], None]] = None,
+    timeout_sec: Optional[float] = None,
 ) -> tuple[int, str, str]:
     if cancel_event is not None and cancel_event.is_set():
         raise ExportCancelledError("Export cancelled before starting FFmpeg.")
 
     proc = await asyncio.create_subprocess_exec(
         *cmd,
+        stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         **build_subprocess_kwargs(low_priority=low_priority),
@@ -242,35 +283,80 @@ async def _run_tracked_subprocess(
     if register_process is not None:
         register_process(proc)
 
+    comm_task = asyncio.create_task(proc.communicate())
+
+    async def _terminate_and_reap(*, force: bool = False) -> None:
+        if proc.returncode is None:
+            try:
+                if force:
+                    proc.kill()
+                else:
+                    proc.terminate()
+            except (ProcessLookupError, OSError):
+                pass
+        if not force and proc.returncode is None:
+            try:
+                await asyncio.wait_for(asyncio.shield(comm_task), timeout=2.0)
+                return
+            except asyncio.TimeoutError:
+                if proc.returncode is None:
+                    try:
+                        proc.kill()
+                    except (ProcessLookupError, OSError):
+                        pass
+            except BaseException:
+                pass
+        try:
+            await asyncio.wait_for(comm_task, timeout=5.0)
+        except BaseException:
+            comm_task.cancel()
+            try:
+                await comm_task
+            except BaseException:
+                pass
+            if proc.returncode is None:
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except BaseException:
+                    pass
+
     try:
-        comm_task = asyncio.create_task(proc.communicate())
         if cancel_event is None:
-            stdout_bytes, stderr_bytes = await comm_task
+            if timeout_sec is not None:
+                try:
+                    stdout_bytes, stderr_bytes = await asyncio.wait_for(
+                        comm_task,
+                        timeout=timeout_sec,
+                    )
+                except asyncio.TimeoutError as exc:
+                    await _terminate_and_reap(force=True)
+                    raise FFmpegTimeoutError(
+                        f"FFmpeg timed out after {timeout_sec:.1f}s",
+                        timeout_sec=timeout_sec,
+                    ) from exc
+            else:
+                stdout_bytes, stderr_bytes = await comm_task
         else:
             cancel_wait = asyncio.create_task(cancel_event.wait())
             done, _pending = await asyncio.wait(
                 {comm_task, cancel_wait},
+                timeout=timeout_sec,
                 return_when=asyncio.FIRST_COMPLETED,
             )
-            if cancel_wait in done and cancel_event.is_set():
-                if proc.returncode is None:
-                    try:
-                        proc.terminate()
-                    except (ProcessLookupError, OSError):
-                        pass
-                    try:
-                        await asyncio.wait_for(proc.wait(), timeout=2.0)
-                    except asyncio.TimeoutError:
-                        try:
-                            proc.kill()
-                            await proc.wait()
-                        except (ProcessLookupError, OSError):
-                            pass
-                comm_task.cancel()
+            if not done:
+                cancel_wait.cancel()
                 try:
-                    await comm_task
+                    await cancel_wait
                 except BaseException:
                     pass
+                await _terminate_and_reap(force=True)
+                eff = float(timeout_sec or 0.0)
+                raise FFmpegTimeoutError(
+                    f"FFmpeg timed out after {eff:.1f}s",
+                    timeout_sec=eff,
+                )
+            if cancel_wait in done and cancel_event.is_set():
+                await _terminate_and_reap(force=False)
                 raise ExportCancelledError("Export cancelled during FFmpeg render.")
             cancel_wait.cancel()
             try:
@@ -285,6 +371,8 @@ async def _run_tracked_subprocess(
             stderr_bytes.decode("utf-8", errors="replace"),
         )
     finally:
+        if not comm_task.done():
+            await _terminate_and_reap(force=True)
         if register_process is not None:
             register_process(None)
 
@@ -315,7 +403,11 @@ async def validate_output_clip(
         "json",
         str(clip_path),
     ]
-    rc, stdout, stderr = await _run_tracked_subprocess(cmd, low_priority=False)
+    rc, stdout, stderr = await _run_tracked_subprocess(
+        cmd,
+        low_priority=False,
+        timeout_sec=DEFAULT_FFPROBE_TIMEOUT_SEC,
+    )
     if rc != 0:
         raise RuntimeError(f"ffprobe failed for {clip_path.name}: {stderr.strip()}")
 
@@ -355,11 +447,13 @@ def _build_video_command(
     encoder: str,
     safe_single_thread: bool,
     use_cuda_hwaccel: bool = False,
+    minimal_nvenc: bool = False,
 ) -> list[str]:
     trim_start = choose_trim_start_sec(clip, scene_duration_sec)
     cmd = [
         ffmpeg_bin,
         "-y",
+        "-nostdin",
         "-hide_banner",
         "-loglevel",
         "error",
@@ -386,7 +480,7 @@ def _build_video_command(
             "-an",
             "-c:v",
             encoder,
-            *encoder_quality_args(encoder),
+            *encoder_quality_args(encoder, minimal=minimal_nvenc),
             "-movflags",
             "+faststart",
         ]
@@ -409,6 +503,7 @@ def _build_image_command(
     encoder: str,
     safe_single_thread: bool,
     video_format: VideoFormat = "16:9",
+    minimal_nvenc: bool = False,
 ) -> list[str]:
     total_frames = max(2, int(round(scene_duration_sec * fps)))
     denom = max(total_frames - 1, 1)
@@ -425,6 +520,7 @@ def _build_image_command(
     cmd = [
         ffmpeg_bin,
         "-y",
+        "-nostdin",
         "-hide_banner",
         "-loglevel",
         "error",
@@ -441,7 +537,7 @@ def _build_image_command(
         "-an",
         "-c:v",
         encoder,
-        *encoder_quality_args(encoder),
+        *encoder_quality_args(encoder, minimal=minimal_nvenc),
         "-movflags",
         "+faststart",
     ]
@@ -461,10 +557,12 @@ def _build_black_filler_command(
     fps: int,
     encoder: str,
     safe_single_thread: bool,
+    minimal_nvenc: bool = False,
 ) -> list[str]:
     cmd = [
         ffmpeg_bin,
         "-y",
+        "-nostdin",
         "-hide_banner",
         "-loglevel",
         "error",
@@ -476,7 +574,7 @@ def _build_black_filler_command(
         f"{scene_duration_sec:.3f}",
         "-c:v",
         encoder,
-        *encoder_quality_args(encoder),
+        *encoder_quality_args(encoder, minimal=minimal_nvenc),
         "-movflags",
         "+faststart",
     ]
@@ -503,10 +601,15 @@ async def render_scene_clip(
     register_process: Optional[Callable[[Optional[asyncio.subprocess.Process]], None]] = None,
     coverr_api_key: str = "",
     projects_dir: Optional[Path] = None,
+    clip_timeout_sec: Optional[float] = None,
 ) -> ClipRenderOutcome:
-    """Download, encode, and verify one scene clip, retrying HD thumbnails & alternates before black filler."""
+    """Download, encode, and verify one scene clip with hard timeout, two-tier NVENC, and clean fallbacks."""
     width, height = target_dimensions(video_format, resolution_preset)
     min_hd_w, min_hd_h = MIN_HD_RESOLUTION_BY_FORMAT[video_format]
+    effective_timeout = compute_clip_timeout_sec(
+        scene.duration_sec,
+        override_sec=clip_timeout_sec,
+    )
     warnings: list[str] = []
     output_path.parent.mkdir(parents=True, exist_ok=True)
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -557,18 +660,23 @@ async def render_scene_clip(
         for attempt_idx, (asset_url, as_image, enforce_thumb_hd, attempt_label) in enumerate(url_attempts):
             parsed = urlparse(asset_url)
             raw_ext = (
-                (file_uri_to_path(asset_url).suffix if parsed.scheme == "file" else Path(unquote(parsed.path)).suffix)
-                or (".jpg" if as_image else ".mp4")
+                file_uri_to_path(asset_url).suffix
+                if parsed.scheme == "file"
+                else Path(unquote(parsed.path)).suffix
             )
-            raw_download_path = work_dir / f"{scene.id}_cand{candidate_idx}_{attempt_idx}{raw_ext}"
-            prep_png_path = work_dir / f"{scene.id}_cand{candidate_idx}_{attempt_idx}_prep.png"
+            safe_ext = _sanitize_ext(raw_ext, default_ext=".jpg" if as_image else ".mp4")
+            raw_download_path = work_dir / f"s{scene.index + 1:03d}_c{candidate_idx}_{attempt_idx}{safe_ext}"
+            prep_png_path = work_dir / f"s{scene.index + 1:03d}_c{candidate_idx}_{attempt_idx}.png"
 
             try:
-                await download_asset(
-                    asset_url,
-                    raw_download_path,
-                    http_client=http_client,
-                    projects_dir=projects_dir,
+                await asyncio.wait_for(
+                    download_asset(
+                        asset_url,
+                        raw_download_path,
+                        http_client=http_client,
+                        projects_dir=projects_dir,
+                    ),
+                    timeout=DEFAULT_DOWNLOAD_TIMEOUT_SEC,
                 )
                 effective_input = raw_download_path
                 if as_image:
@@ -593,12 +701,23 @@ async def render_scene_clip(
                 continue
 
             for encoder in encoder_session.candidates_for_clip():
-                hwaccel_attempts = (
-                    (True, False)
-                    if (not as_image and encoder == "h264_nvenc")
-                    else (False,)
-                )
-                for use_cuda_hwaccel in hwaccel_attempts:
+                if encoder == "h264_nvenc":
+                    if not as_image:
+                        if encoder_session.uses_nvenc_minimal():
+                            attempts = [(True, True), (False, True)]
+                        else:
+                            attempts = [(True, False), (False, False), (False, True)]
+                    else:
+                        # Still images NEVER use -hwaccel cuda.
+                        if encoder_session.uses_nvenc_minimal():
+                            attempts = [(False, True)]
+                        else:
+                            attempts = [(False, False), (False, True)]
+                else:
+                    attempts = [(False, False)]
+
+                turing_full_err: Optional[str] = None
+                for attempt_pos, (use_cuda_hwaccel, minimal_nvenc) in enumerate(attempts):
                     cmd = (
                         _build_image_command(
                             ffmpeg_bin=ffmpeg_bin,
@@ -611,6 +730,7 @@ async def render_scene_clip(
                             encoder=encoder,
                             safe_single_thread=safe_single_thread,
                             video_format=video_format,
+                            minimal_nvenc=minimal_nvenc,
                         )
                         if as_image
                         else _build_video_command(
@@ -625,6 +745,7 @@ async def render_scene_clip(
                             encoder=encoder,
                             safe_single_thread=safe_single_thread,
                             use_cuda_hwaccel=use_cuda_hwaccel,
+                            minimal_nvenc=minimal_nvenc,
                         )
                     )
                     try:
@@ -633,6 +754,7 @@ async def render_scene_clip(
                             low_priority=True,
                             cancel_event=cancel_event,
                             register_process=register_process,
+                            timeout_sec=effective_timeout,
                         )
                         if rc != 0:
                             raise RuntimeError(stderr.strip() or f"FFmpeg exited with code {rc}")
@@ -643,6 +765,12 @@ async def render_scene_clip(
                             expected_height=height,
                             expected_duration_sec=scene.duration_sec,
                         )
+                        if encoder == "h264_nvenc" and minimal_nvenc and turing_full_err is not None:
+                            encoder_session.mark_nvenc_minimal(turing_full_err)
+                            warnings.append(
+                                f"{scene.id}: h264_nvenc full Turing flags failed ({turing_full_err}); "
+                                "switched to minimal compatible NVENC profile."
+                            )
                         if scene.selected_clip is None:
                             warnings.append(
                                 f"{scene.id}: selected_clip was empty; rendered alternate {clip.id} instead."
@@ -659,61 +787,113 @@ async def render_scene_clip(
                         )
                     except ExportCancelledError:
                         raise
+                    except FFmpegTimeoutError as exc:
+                        output_path.unlink(missing_ok=True)
+                        logger.error(
+                            "FFmpeg timed out after %.1fs on scene %s (index=%d, media=%s, encoder=%s, hwaccel=%s, minimal_nvenc=%s)",
+                            effective_timeout,
+                            scene.id,
+                            scene.index,
+                            effective_input,
+                            encoder,
+                            use_cuda_hwaccel,
+                            minimal_nvenc,
+                        )
+                        if use_cuda_hwaccel:
+                            warnings.append(
+                                f"{scene.id} (index {scene.index}): FFmpeg timed out after {effective_timeout:.1f}s "
+                                f"with -hwaccel cuda on {effective_input.name}; retrying software decode."
+                            )
+                            continue
+                        err_summary = f"timeout after {effective_timeout:.1f}s on {effective_input.name}"
+                        warnings.append(
+                            f"{scene.id} (index {scene.index}): encoder '{encoder}' {err_summary} ({attempt_label})."
+                        )
+                        encoder_session.record_failure(encoder, reason=err_summary)
+                        break
                     except Exception as exc:
                         output_path.unlink(missing_ok=True)
+                        err_summary = summarize_ffmpeg_stderr(str(exc))
                         if use_cuda_hwaccel:
                             # Do not burn an encoder strike when NVDEC (-hwaccel cuda) rejects an input stream.
                             continue
-                        encoder_session.record_failure(encoder)
+                        if (
+                            encoder == "h264_nvenc"
+                            and not minimal_nvenc
+                            and attempt_pos + 1 < len(attempts)
+                        ):
+                            turing_full_err = err_summary
+                            continue
+                        encoder_session.record_failure(encoder, reason=err_summary)
                         warnings.append(
-                            f"{scene.id}: encoder '{encoder}' failed for {clip.id} ({attempt_label}): {exc}"
+                            f"{scene.id}: encoder '{encoder}' failed for {clip.id} ({attempt_label}): {err_summary}"
                         )
                         break
 
     # Render black filler fallback only after primary clip, HD thumbnail, and alternates fail.
     last_filler_error: Optional[str] = None
     for encoder in encoder_session.candidates_for_clip():
-        filler_cmd = _build_black_filler_command(
-            ffmpeg_bin=ffmpeg_bin,
-            output_path=output_path,
-            scene_duration_sec=scene.duration_sec,
-            width=width,
-            height=height,
-            fps=fps,
-            encoder=encoder,
-            safe_single_thread=safe_single_thread,
+        filler_profiles = (
+            [True]
+            if (encoder == "h264_nvenc" and encoder_session.uses_nvenc_minimal())
+            else ([False, True] if encoder == "h264_nvenc" else [False])
         )
-        try:
-            rc, _stdout, stderr = await _run_tracked_subprocess(
-                filler_cmd,
-                low_priority=True,
-                cancel_event=cancel_event,
-                register_process=register_process,
-            )
-            if rc != 0:
-                raise RuntimeError(stderr.strip() or f"FFmpeg exited with code {rc}")
-            await validate_output_clip(
-                ffprobe_bin,
-                output_path,
-                expected_width=width,
-                expected_height=height,
-                expected_duration_sec=scene.duration_sec,
-            )
-            return ClipRenderOutcome(
-                scene_id=scene.id,
+        turing_filler_err: Optional[str] = None
+        for profile_pos, minimal_nvenc in enumerate(filler_profiles):
+            filler_cmd = _build_black_filler_command(
+                ffmpeg_bin=ffmpeg_bin,
                 output_path=output_path,
-                used_black_filler=True,
-                real_clip_rendered=False,
-                encoder_used=encoder,
-                warnings=warnings,
-                used_clip=None,
+                scene_duration_sec=scene.duration_sec,
+                width=width,
+                height=height,
+                fps=fps,
+                encoder=encoder,
+                safe_single_thread=safe_single_thread,
+                minimal_nvenc=minimal_nvenc,
             )
-        except ExportCancelledError:
-            raise
-        except Exception as exc:
-            encoder_session.record_failure(encoder)
-            last_filler_error = str(exc)
-            output_path.unlink(missing_ok=True)
+            try:
+                rc, _stdout, stderr = await _run_tracked_subprocess(
+                    filler_cmd,
+                    low_priority=True,
+                    cancel_event=cancel_event,
+                    register_process=register_process,
+                    timeout_sec=effective_timeout,
+                )
+                if rc != 0:
+                    raise RuntimeError(stderr.strip() or f"FFmpeg exited with code {rc}")
+                await validate_output_clip(
+                    ffprobe_bin,
+                    output_path,
+                    expected_width=width,
+                    expected_height=height,
+                    expected_duration_sec=scene.duration_sec,
+                )
+                if encoder == "h264_nvenc" and minimal_nvenc and turing_filler_err is not None:
+                    encoder_session.mark_nvenc_minimal(turing_filler_err)
+                return ClipRenderOutcome(
+                    scene_id=scene.id,
+                    output_path=output_path,
+                    used_black_filler=True,
+                    real_clip_rendered=False,
+                    encoder_used=encoder,
+                    warnings=warnings,
+                    used_clip=None,
+                )
+            except ExportCancelledError:
+                raise
+            except Exception as exc:
+                output_path.unlink(missing_ok=True)
+                err_summary = summarize_ffmpeg_stderr(str(exc))
+                if (
+                    encoder == "h264_nvenc"
+                    and not minimal_nvenc
+                    and profile_pos + 1 < len(filler_profiles)
+                ):
+                    turing_filler_err = err_summary
+                    continue
+                encoder_session.record_failure(encoder, reason=err_summary)
+                last_filler_error = err_summary
+                break
 
     raise RuntimeError(
         f"Failed to render clip or black filler for {scene.id}: {last_filler_error}"

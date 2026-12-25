@@ -324,6 +324,7 @@ export interface ExportStatus {
   encoder_rankings: string[];
   encoder_failures: Record<string, number>;
   dropped_encoders: string[];
+  encoder_fallback_reasons?: string[];
   output_dir: string;
   artifacts: string[];
   zip_ready: boolean;

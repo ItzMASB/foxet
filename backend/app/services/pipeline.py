@@ -26,6 +26,7 @@ from app.models.timeline import (
     Timeline,
     TimelineMetadata,
 )
+from app.services.keep_awake import keep_system_awake
 from app.services.llm_router import LLMRouter
 from app.services.media_search import MediaSearchService
 from app.services.pacing import pace_words_into_scenes
@@ -291,255 +292,256 @@ class JobManager:
             return
 
         warnings: list[str] = []
-        try:
-            stored_settings = self._settings_store.load()
-            router_session = self._llm_router.new_session(stored_settings)
+        with keep_system_awake():
+            try:
+                stored_settings = self._settings_store.load()
+                router_session = self._llm_router.new_session(stored_settings)
 
-            # 1. Transcription
-            self._start_step(
-                job,
-                "transcribing",
-                "Transcribing voiceover locally with faster-whisper...",
-            )
-
-            def _on_transcribe_progress(
-                completed: int,
-                total: int,
-                eta_seconds: Optional[float],
-                message: Optional[str],
-            ) -> None:
-                self._update_stage_progress(
+                # 1. Transcription
+                self._start_step(
                     job,
-                    pct_start=5,
-                    pct_end=31,
-                    eta_seconds=eta_seconds,
-                    stage_completed=completed,
-                    stage_total=total,
-                    message=message,
+                    "transcribing",
+                    "Transcribing voiceover locally with faster-whisper...",
                 )
 
-            transcript = await asyncio.to_thread(
-                self._transcriber.transcribe,
-                audio_path,
-                progress_callback=_on_transcribe_progress,
-            )
-            warnings.extend(transcript.warnings)
-            job.warnings = list(dict.fromkeys(warnings))
-            self._project_store.save_transcript(
-                job.project_id,
-                transcript.model_dump(mode="json"),
-            )
-            self._complete_step(
-                job,
-                "transcribing",
-                f"Transcribed {len(transcript.words)} words ({transcript.duration_sec:.2f}s).",
-                progress_percent=31,
-            )
-
-            # 2. Scene Pacing
-            self._start_step(
-                job,
-                "pacing",
-                f"Grouping words into scenes ({job.settings.pace}, {job.settings.hook})...",
-            )
-            paced_scenes = pace_words_into_scenes(
-                transcript.words,
-                transcript.duration_sec,
-                job.settings,
-                pacing_sections=stored_settings.pacing_sections,
-            )
-            self._complete_step(
-                job,
-                "pacing",
-                f"Created {len(paced_scenes)} contiguous scenes.",
-                progress_percent=35,
-            )
-
-            # 3. Story Understanding
-            self._start_step(
-                job,
-                "understanding",
-                "Generating cohesive visual queries...",
-            )
-
-            def _on_story_progress(
-                completed: int,
-                total: int,
-                eta_seconds: Optional[float],
-                message: Optional[str],
-            ) -> None:
-                self._update_stage_progress(
-                    job,
-                    pct_start=36,
-                    pct_end=52,
-                    eta_seconds=eta_seconds,
-                    stage_completed=completed,
-                    stage_total=total,
-                    message=message,
-                )
-
-            story_result = await self._story_service.generate_visual_queries(
-                transcript.text,
-                paced_scenes,
-                job.settings,
-                stored_settings,
-                router_session=router_session,
-                progress_callback=_on_story_progress,
-            )
-            warnings.extend(story_result.warnings)
-            job.warnings = list(dict.fromkeys(warnings))
-            self._complete_step(
-                job,
-                "understanding",
-                f"Generated visual queries via {story_result.story_engine}.",
-                progress_percent=52,
-            )
-
-            # 4. Media Search
-            self._start_step(
-                job,
-                "searching",
-                "Searching Coverr, Pixabay, Pexels, Unsplash, local library & photo archives...",
-            )
-
-            def _on_search_progress(
-                phase: str,
-                completed: int,
-                total: int,
-                eta_seconds: Optional[float],
-                message: Optional[str],
-            ) -> None:
-                if phase == "gather":
-                    pct_start, pct_end = 53, 72
-                else:
-                    pct_start, pct_end = 72, 91
-                self._update_stage_progress(
-                    job,
-                    pct_start=pct_start,
-                    pct_end=pct_end,
-                    eta_seconds=eta_seconds,
-                    stage_completed=completed,
-                    stage_total=total,
-                    message=message,
-                )
-
-            media_result = await self._media_search_service.search_scenes(
-                paced_scenes,
-                story_result.plans_by_scene_id,
-                job.settings,
-                stored_settings,
-                story_theme=story_result.story_theme,
-                router_session=router_session,
-                progress_callback=_on_search_progress,
-            )
-            warnings.extend(media_result.warnings)
-            job.warnings = list(dict.fromkeys(warnings))
-            self._complete_step(
-                job,
-                "searching",
-                f"Matched B-roll across {len(paced_scenes)} scenes.",
-                progress_percent=91,
-            )
-
-            # 5. Assemble & Validate Timeline
-            self._start_step(
-                job,
-                "assembling",
-                "Assembling and validating timeline.json...",
-            )
-            assembled_scenes: list[Scene] = []
-            for paced in paced_scenes:
-                plan = story_result.plans_by_scene_id[paced.id]
-                match = media_result.matches_by_scene_id[paced.id]
-                selected = match.selected_clip
-                assembled_scenes.append(
-                    Scene(
-                        id=paced.id,
-                        index=paced.index,
-                        start_sec=paced.start_sec,
-                        end_sec=paced.end_sec,
-                        duration_sec=paced.duration_sec,
-                        is_hook=paced.is_hook,
-                        spoken_line=paced.spoken_line,
-                        words=paced.words,
-                        visual_query=plan.visual_query,
-                        metaphor_query=getattr(plan, "metaphor_query", None) or None,
-                        broad_query=getattr(plan, "broad_query", None) or plan.fallback_query or None,
-                        fallback_query=plan.fallback_query or getattr(plan, "broad_query", None) or None,
-                        visual_query_source=plan.source,
-                        visual_keywords=plan.visual_keywords,
-                        preferred_media_type=plan.preferred_media_type,
-                        prefers_real_photo=plan.prefers_real_photo,
-                        entity_focus=plan.entity_focus,
-                        selected_clip=selected,
-                        alternates=match.alternates,
-                        match_score=selected.match_score if selected else None,
-                        source_attribution=selected.attribution if selected else None,
-                        needs_review=match.needs_review,
-                        low_confidence=bool(getattr(match, "low_confidence", False)),
-                        review_reason=match.review_reason,
+                def _on_transcribe_progress(
+                    completed: int,
+                    total: int,
+                    eta_seconds: Optional[float],
+                    message: Optional[str],
+                ) -> None:
+                    self._update_stage_progress(
+                        job,
+                        pct_start=5,
+                        pct_end=31,
+                        eta_seconds=eta_seconds,
+                        stage_completed=completed,
+                        stage_total=total,
+                        message=message,
                     )
+
+                transcript = await asyncio.to_thread(
+                    self._transcriber.transcribe,
+                    audio_path,
+                    progress_callback=_on_transcribe_progress,
+                )
+                warnings.extend(transcript.warnings)
+                job.warnings = list(dict.fromkeys(warnings))
+                self._project_store.save_transcript(
+                    job.project_id,
+                    transcript.model_dump(mode="json"),
+                )
+                self._complete_step(
+                    job,
+                    "transcribing",
+                    f"Transcribed {len(transcript.words)} words ({transcript.duration_sec:.2f}s).",
+                    progress_percent=31,
                 )
 
-            now = _utcnow()
-            timeline = Timeline(
-                schema_version=TIMELINE_SCHEMA_VERSION,
-                project=ProjectInfo(
-                    id=job.project_id,
-                    name=job.project_name,
-                    created_at=job.created_at,
-                    updated_at=now,
-                    audio=AudioSource(
-                        filename=job.audio_filename,
-                        path=f"source{audio_ext}",
-                        duration_sec=transcript.duration_sec,
-                        language=transcript.language,
-                    ),
-                    full_transcript=transcript.text,
-                ),
-                settings=job.settings,
-                scenes=assembled_scenes,
-                metadata=TimelineMetadata(
-                    job_id=job.job_id,
-                    whisper_model=transcript.whisper_model,
-                    story_theme=story_result.story_theme,
-                    story_engine=story_result.story_engine,
-                    gemini_model=story_result.gemini_model,
-                    visual_scoring_mode=media_result.visual_scoring_mode,
-                    providers_queried=media_result.providers_queried,
-                    warnings=list(dict.fromkeys(warnings)),
-                ),
-            )
-            self._project_store.save_timeline(job.project_id, timeline)
-            if self._media_library is not None:
-                try:
-                    await asyncio.to_thread(self._media_library.sync_project_timeline, timeline)
-                except Exception as lib_exc:
-                    logger.debug("Media library timeline sync skipped: %s", lib_exc)
-            self._complete_step(
-                job,
-                "assembling",
-                "timeline.json validated and saved.",
-                progress_percent=99,
-            )
+                # 2. Scene Pacing
+                self._start_step(
+                    job,
+                    "pacing",
+                    f"Grouping words into scenes ({job.settings.pace}, {job.settings.hook})...",
+                )
+                paced_scenes = pace_words_into_scenes(
+                    transcript.words,
+                    transcript.duration_sec,
+                    job.settings,
+                    pacing_sections=stored_settings.pacing_sections,
+                )
+                self._complete_step(
+                    job,
+                    "pacing",
+                    f"Created {len(paced_scenes)} contiguous scenes.",
+                    progress_percent=35,
+                )
 
-            with self._progress_lock:
-                job.status = "completed"
-                job.current_step = None
-                job.progress_percent = 100
-                job.eta_seconds = 0.0
-                job.stage_completed = None
-                job.stage_total = None
-                job.message = "Timeline ready"
+                # 3. Story Understanding
+                self._start_step(
+                    job,
+                    "understanding",
+                    "Generating cohesive visual queries...",
+                )
+
+                def _on_story_progress(
+                    completed: int,
+                    total: int,
+                    eta_seconds: Optional[float],
+                    message: Optional[str],
+                ) -> None:
+                    self._update_stage_progress(
+                        job,
+                        pct_start=36,
+                        pct_end=52,
+                        eta_seconds=eta_seconds,
+                        stage_completed=completed,
+                        stage_total=total,
+                        message=message,
+                    )
+
+                story_result = await self._story_service.generate_visual_queries(
+                    transcript.text,
+                    paced_scenes,
+                    job.settings,
+                    stored_settings,
+                    router_session=router_session,
+                    progress_callback=_on_story_progress,
+                )
+                warnings.extend(story_result.warnings)
                 job.warnings = list(dict.fromkeys(warnings))
-                job.timeline_ready = True
-                job.timeline_url = f"/api/projects/{job.project_id}/timeline"
-                job.updated_at = now
-                job.completed_at = now
-                self._project_store.save_job(job)
-                self._last_progress_save.pop(job.job_id, None)
-        except asyncio.CancelledError:
-            self._fail_job(job, "Job cancelled during shutdown.")
-            raise
-        except Exception as exc:
-            self._fail_job(job, str(exc))
+                self._complete_step(
+                    job,
+                    "understanding",
+                    f"Generated visual queries via {story_result.story_engine}.",
+                    progress_percent=52,
+                )
+
+                # 4. Media Search
+                self._start_step(
+                    job,
+                    "searching",
+                    "Searching Coverr, Pixabay, Pexels, Unsplash, local library & photo archives...",
+                )
+
+                def _on_search_progress(
+                    phase: str,
+                    completed: int,
+                    total: int,
+                    eta_seconds: Optional[float],
+                    message: Optional[str],
+                ) -> None:
+                    if phase == "gather":
+                        pct_start, pct_end = 53, 72
+                    else:
+                        pct_start, pct_end = 72, 91
+                    self._update_stage_progress(
+                        job,
+                        pct_start=pct_start,
+                        pct_end=pct_end,
+                        eta_seconds=eta_seconds,
+                        stage_completed=completed,
+                        stage_total=total,
+                        message=message,
+                    )
+
+                media_result = await self._media_search_service.search_scenes(
+                    paced_scenes,
+                    story_result.plans_by_scene_id,
+                    job.settings,
+                    stored_settings,
+                    story_theme=story_result.story_theme,
+                    router_session=router_session,
+                    progress_callback=_on_search_progress,
+                )
+                warnings.extend(media_result.warnings)
+                job.warnings = list(dict.fromkeys(warnings))
+                self._complete_step(
+                    job,
+                    "searching",
+                    f"Matched B-roll across {len(paced_scenes)} scenes.",
+                    progress_percent=91,
+                )
+
+                # 5. Assemble & Validate Timeline
+                self._start_step(
+                    job,
+                    "assembling",
+                    "Assembling and validating timeline.json...",
+                )
+                assembled_scenes: list[Scene] = []
+                for paced in paced_scenes:
+                    plan = story_result.plans_by_scene_id[paced.id]
+                    match = media_result.matches_by_scene_id[paced.id]
+                    selected = match.selected_clip
+                    assembled_scenes.append(
+                        Scene(
+                            id=paced.id,
+                            index=paced.index,
+                            start_sec=paced.start_sec,
+                            end_sec=paced.end_sec,
+                            duration_sec=paced.duration_sec,
+                            is_hook=paced.is_hook,
+                            spoken_line=paced.spoken_line,
+                            words=paced.words,
+                            visual_query=plan.visual_query,
+                            metaphor_query=getattr(plan, "metaphor_query", None) or None,
+                            broad_query=getattr(plan, "broad_query", None) or plan.fallback_query or None,
+                            fallback_query=plan.fallback_query or getattr(plan, "broad_query", None) or None,
+                            visual_query_source=plan.source,
+                            visual_keywords=plan.visual_keywords,
+                            preferred_media_type=plan.preferred_media_type,
+                            prefers_real_photo=plan.prefers_real_photo,
+                            entity_focus=plan.entity_focus,
+                            selected_clip=selected,
+                            alternates=match.alternates,
+                            match_score=selected.match_score if selected else None,
+                            source_attribution=selected.attribution if selected else None,
+                            needs_review=match.needs_review,
+                            low_confidence=bool(getattr(match, "low_confidence", False)),
+                            review_reason=match.review_reason,
+                        )
+                    )
+
+                now = _utcnow()
+                timeline = Timeline(
+                    schema_version=TIMELINE_SCHEMA_VERSION,
+                    project=ProjectInfo(
+                        id=job.project_id,
+                        name=job.project_name,
+                        created_at=job.created_at,
+                        updated_at=now,
+                        audio=AudioSource(
+                            filename=job.audio_filename,
+                            path=f"source{audio_ext}",
+                            duration_sec=transcript.duration_sec,
+                            language=transcript.language,
+                        ),
+                        full_transcript=transcript.text,
+                    ),
+                    settings=job.settings,
+                    scenes=assembled_scenes,
+                    metadata=TimelineMetadata(
+                        job_id=job.job_id,
+                        whisper_model=transcript.whisper_model,
+                        story_theme=story_result.story_theme,
+                        story_engine=story_result.story_engine,
+                        gemini_model=story_result.gemini_model,
+                        visual_scoring_mode=media_result.visual_scoring_mode,
+                        providers_queried=media_result.providers_queried,
+                        warnings=list(dict.fromkeys(warnings)),
+                    ),
+                )
+                self._project_store.save_timeline(job.project_id, timeline)
+                if self._media_library is not None:
+                    try:
+                        await asyncio.to_thread(self._media_library.sync_project_timeline, timeline)
+                    except Exception as lib_exc:
+                        logger.debug("Media library timeline sync skipped: %s", lib_exc)
+                self._complete_step(
+                    job,
+                    "assembling",
+                    "timeline.json validated and saved.",
+                    progress_percent=99,
+                )
+
+                with self._progress_lock:
+                    job.status = "completed"
+                    job.current_step = None
+                    job.progress_percent = 100
+                    job.eta_seconds = 0.0
+                    job.stage_completed = None
+                    job.stage_total = None
+                    job.message = "Timeline ready"
+                    job.warnings = list(dict.fromkeys(warnings))
+                    job.timeline_ready = True
+                    job.timeline_url = f"/api/projects/{job.project_id}/timeline"
+                    job.updated_at = now
+                    job.completed_at = now
+                    self._project_store.save_job(job)
+                    self._last_progress_save.pop(job.job_id, None)
+            except asyncio.CancelledError:
+                self._fail_job(job, "Job cancelled during shutdown.")
+                raise
+            except Exception as exc:
+                self._fail_job(job, str(exc))

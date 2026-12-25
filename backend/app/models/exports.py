@@ -52,6 +52,8 @@ class EncoderBenchmarkResult(BaseModel):
     expires_at: datetime
     rankings: list[EncoderBenchmarkEntry] = Field(default_factory=list)
     ranked_encoders: list[str] = Field(default_factory=list)
+    nvenc_profile: Optional[Literal["turing_hq", "minimal"]] = None
+    encoder_errors: dict[str, str] = Field(default_factory=dict)
 
 
 class ExportRequest(BaseModel):
@@ -86,6 +88,7 @@ class ExportStatus(BaseModel):
     encoder_rankings: list[str] = Field(default_factory=list)
     encoder_failures: dict[str, int] = Field(default_factory=dict)
     dropped_encoders: list[str] = Field(default_factory=list)
+    encoder_fallback_reasons: list[str] = Field(default_factory=list)
     output_dir: str = Field(..., min_length=1)
     artifacts: list[str] = Field(default_factory=list)
     zip_ready: bool = False

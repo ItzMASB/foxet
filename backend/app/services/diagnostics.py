@@ -37,17 +37,15 @@ def _scrub_optional(text: Optional[str], stored: StoredSettings) -> Optional[str
     return scrub_secrets(text, stored)
 
 
-def _read_cached_ranked_encoders(config: AppConfig, fallback: list[str]) -> list[str]:
+def _read_cached_benchmark(config: AppConfig) -> Optional[EncoderBenchmarkResult]:
     if config.ffmpeg_cache_file.is_file():
         try:
-            cached = EncoderBenchmarkResult.model_validate_json(
+            return EncoderBenchmarkResult.model_validate_json(
                 config.ffmpeg_cache_file.read_text(encoding="utf-8")
             )
-            if cached.ranked_encoders:
-                return list(cached.ranked_encoders)
         except Exception:
             pass
-    return list(fallback)
+    return None
 
 
 async def build_sanitized_diagnostics(
@@ -60,9 +58,20 @@ async def build_sanitized_diagnostics(
     """Assemble a human- and JSON-friendly diagnostics report with zero API keys."""
     stored = settings_store.load()
     ffmpeg = await export_manager.get_ffmpeg_health(recheck=False)
-    ranked_encoders = _read_cached_ranked_encoders(
-        config,
-        ffmpeg.available_h264_encoders,
+    cached_bench = _read_cached_benchmark(config)
+    ranked_encoders = (
+        list(cached_bench.ranked_encoders)
+        if cached_bench is not None and cached_bench.ranked_encoders
+        else list(ffmpeg.available_h264_encoders)
+    )
+    nvenc_profile = cached_bench.nvenc_profile if cached_bench is not None else None
+    encoder_errors = (
+        {
+            enc_name: scrub_secrets(err_msg, stored)
+            for enc_name, err_msg in cached_bench.encoder_errors.items()
+        }
+        if cached_bench is not None
+        else {}
     )
 
     primary_gemini = stored.primary_gemini_slot()
@@ -131,6 +140,10 @@ async def build_sanitized_diagnostics(
             total_clips=exp.total_clips,
             black_filler_count=exp.black_filler_count,
             active_encoder=exp.active_encoder,
+            dropped_encoders=list(exp.dropped_encoders),
+            encoder_fallback_reasons=[
+                scrub_secrets(r, stored) for r in exp.encoder_fallback_reasons
+            ],
             updated_at=exp.updated_at,
             error=_scrub_optional(exp.error, stored),
         )
@@ -152,25 +165,33 @@ async def build_sanitized_diagnostics(
         f"  Version: {ffmpeg.version or 'unavailable'}",
         f"  Safe single-thread mode: {ffmpeg.safe_single_thread}",
         f"  Ranked H.264 encoders: {', '.join(ranked_encoders) if ranked_encoders else 'none'}",
-        f"  Diagnostics: {scrub_secrets(ffmpeg.diagnostics, stored)}",
-        "",
-        "Settings (keys redacted):",
-        f"  Coverr configured: {settings_summary.coverr_configured}",
-        f"  Pixabay configured: {settings_summary.pixabay_configured}",
-        f"  Pexels configured: {settings_summary.pexels_configured}",
-        f"  Unsplash configured: {settings_summary.unsplash_configured}",
-        f"  Smithsonian configured: {settings_summary.smithsonian_configured}",
-        f"  Europeana configured: {settings_summary.europeana_configured}",
-        f"  Gemini configured: {settings_summary.gemini_configured}",
-        f"  Active AI slots configured: {settings_summary.ai_providers_configured}",
-        f"  Real photos enabled: {settings_summary.enable_real_photos}",
-        f"  AI clip verification: {settings_summary.ai_clip_verification}",
-        f"  Reuse past project media: {settings_summary.reuse_past_project_media}",
-        f"  Gemini model: {settings_summary.gemini_model}",
-        f"  Visual scoring mode: {settings_summary.visual_scoring_mode}",
-        "",
-        f"Recent Jobs ({len(recent_jobs)}):",
     ]
+    if nvenc_profile:
+        lines.append(f"  NVENC profile: {nvenc_profile}")
+    for enc_name, err_reason in encoder_errors.items():
+        lines.append(f"  Encoder probe error ({enc_name}): {err_reason}")
+    lines.extend(
+        [
+            f"  Diagnostics: {scrub_secrets(ffmpeg.diagnostics, stored)}",
+            "",
+            "Settings (keys redacted):",
+            f"  Coverr configured: {settings_summary.coverr_configured}",
+            f"  Pixabay configured: {settings_summary.pixabay_configured}",
+            f"  Pexels configured: {settings_summary.pexels_configured}",
+            f"  Unsplash configured: {settings_summary.unsplash_configured}",
+            f"  Smithsonian configured: {settings_summary.smithsonian_configured}",
+            f"  Europeana configured: {settings_summary.europeana_configured}",
+            f"  Gemini configured: {settings_summary.gemini_configured}",
+            f"  Active AI slots configured: {settings_summary.ai_providers_configured}",
+            f"  Real photos enabled: {settings_summary.enable_real_photos}",
+            f"  AI clip verification: {settings_summary.ai_clip_verification}",
+            f"  Reuse past project media: {settings_summary.reuse_past_project_media}",
+            f"  Gemini model: {settings_summary.gemini_model}",
+            f"  Visual scoring mode: {settings_summary.visual_scoring_mode}",
+            "",
+            f"Recent Jobs ({len(recent_jobs)}):",
+        ]
+    )
     if not recent_jobs:
         lines.append("  (none)")
     for job in recent_jobs:
@@ -186,12 +207,19 @@ async def build_sanitized_diagnostics(
     if not recent_exports:
         lines.append("  (none)")
     for exp in recent_exports:
+        dropped_suffix = (
+            f" dropped=[{', '.join(exp.dropped_encoders)}]"
+            if exp.dropped_encoders
+            else ""
+        )
         lines.append(
             f"  - {exp.export_id} [{exp.project_id}] status={exp.status} "
             f"clips={exp.completed_clips}/{exp.total_clips} fillers={exp.black_filler_count} "
-            f"encoder={exp.active_encoder or 'n/a'}"
+            f"encoder={exp.active_encoder or 'n/a'}{dropped_suffix}"
             + (f" error={exp.error}" if exp.error else "")
         )
+        for reason in exp.encoder_fallback_reasons:
+            lines.append(f"      encoder_fallback: {reason}")
 
     plain_text = scrub_secrets("\n".join(lines), stored)
     return DiagnosticsResponse(
@@ -202,6 +230,8 @@ async def build_sanitized_diagnostics(
         python_version=python_version,
         ffmpeg=ffmpeg,
         ranked_encoders=ranked_encoders,
+        nvenc_profile=nvenc_profile,
+        encoder_errors=encoder_errors,
         settings_summary=settings_summary,
         recent_jobs=recent_jobs,
         recent_exports=recent_exports,

@@ -1,6 +1,6 @@
 [package]
 name = "foxet-desktop"
-version = "1.0.3"
+version = "1.0.4"
 description = "Foxet - Local-first voiceover-to-B-roll video assembly studio"
 authors = ["ItzMASB"]
 edition = "2021"

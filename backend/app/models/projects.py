@@ -103,6 +103,8 @@ class DiagnosticsExportEntry(BaseModel):
     total_clips: int
     black_filler_count: int
     active_encoder: Optional[str] = None
+    dropped_encoders: list[str] = Field(default_factory=list)
+    encoder_fallback_reasons: list[str] = Field(default_factory=list)
     updated_at: datetime
     error: Optional[str] = None
 
@@ -139,6 +141,8 @@ class DiagnosticsResponse(BaseModel):
     python_version: str
     ffmpeg: FFmpegHealthReport
     ranked_encoders: list[str] = Field(default_factory=list)
+    nvenc_profile: Optional[str] = None
+    encoder_errors: dict[str, str] = Field(default_factory=dict)
     settings_summary: DiagnosticsSettingsSummary
     recent_jobs: list[DiagnosticsJobEntry] = Field(default_factory=list)
     recent_exports: list[DiagnosticsExportEntry] = Field(default_factory=list)
