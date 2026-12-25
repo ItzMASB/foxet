@@ -356,6 +356,61 @@ class ProjectStore:
         with self._lock:
             return self._list_exports_unlocked(limit=limit)
 
+    def reconcile_stale_jobs(
+        self,
+        *,
+        reason: str = "Interrupted by app restart before completion",
+    ) -> list[JobStatus]:
+        """Mark persisted queued/running jobs from a prior process as failed on startup."""
+        reconciled: list[JobStatus] = []
+        with self._lock:
+            for path, job in self._list_jobs_unlocked():
+                if job.status not in {"queued", "running"}:
+                    continue
+                now = datetime.now(timezone.utc)
+                job.status = "failed"
+                job.error = reason
+                job.message = reason
+                job.eta_seconds = None
+                job.updated_at = now
+                job.completed_at = now
+                for step in job.steps:
+                    if step.status == "in_progress":
+                        step.status = "failed"
+                        step.message = reason
+                        step.completed_at = now
+                _atomic_write_text(
+                    path,
+                    json.dumps(job.model_dump(mode="json"), indent=2) + "\n",
+                )
+                reconciled.append(job)
+        return reconciled
+
+    def reconcile_stale_exports(
+        self,
+        *,
+        reason: str = "Interrupted by app restart before completion",
+    ) -> list[ExportStatus]:
+        """Mark persisted queued/running exports from a prior process as failed on startup."""
+        reconciled: list[ExportStatus] = []
+        with self._lock:
+            for exp_dir, exp in self._list_export_entries_unlocked(limit=None):
+                if exp.status not in {"queued", "running"}:
+                    continue
+                now = datetime.now(timezone.utc)
+                exp.status = "failed"
+                exp.error = reason
+                exp.eta_sec = None
+                exp.eta_seconds = None
+                exp.updated_at = now
+                exp.completed_at = now
+                _atomic_write_text(
+                    exp_dir / "export_status.json",
+                    json.dumps(exp.model_dump(mode="json"), indent=2) + "\n",
+                )
+                reconciled.append(exp)
+        return reconciled
+
     def _build_project_summary_unlocked(
         self,
         *,

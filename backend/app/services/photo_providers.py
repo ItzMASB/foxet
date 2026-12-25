@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import email.utils
 import re
 import socket
 import threading
+import time
+from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Optional
 from urllib.parse import quote, urlparse
 
@@ -91,6 +94,18 @@ _DNS_CONNECT_MARKERS: tuple[str, ...] = (
 )
 
 
+_DNS_LOOKUP_MARKERS: tuple[str, ...] = (
+    "getaddrinfo failed",
+    "errno 11001",
+    "11001",
+    "name or service not known",
+    "nodename nor servname",
+    "temporary failure in name resolution",
+    "failed to resolve",
+    "could not resolve host",
+)
+
+
 class ProviderConnectionError(RuntimeError):
     """Raised when a media/photo provider hits a DNS or network connectivity failure."""
 
@@ -106,6 +121,40 @@ class ProviderPausedError(RuntimeError):
     def __init__(self, provider: MediaProvider) -> None:
         super().__init__(f"{provider} paused for the remainder of this job due to repeated connection errors.")
         self.provider = provider
+
+
+class ProviderRateLimitedError(ProviderPausedError):
+    """Raised when a provider returns HTTP 429 and enters a cooldown or job-level pause."""
+
+    def __init__(
+        self,
+        provider: MediaProvider,
+        *,
+        retry_after_sec: Optional[float] = None,
+        permanent: bool = False,
+    ) -> None:
+        super().__init__(provider)
+        self.retry_after_sec = retry_after_sec
+        self.permanent = permanent
+
+
+def is_dns_lookup_error(exc_or_text: BaseException | str) -> bool:
+    """Return True strictly for DNS resolution failures (excluding TCP resets like WinError 10054)."""
+    if isinstance(exc_or_text, str):
+        lowered = exc_or_text.lower()
+        return any(marker in lowered for marker in _DNS_LOOKUP_MARKERS)
+
+    seen: set[int] = set()
+    curr: Optional[BaseException] = exc_or_text
+    while curr is not None and id(curr) not in seen:
+        seen.add(id(curr))
+        if isinstance(curr, socket.gaierror):
+            return True
+        msg = str(curr).lower()
+        if any(marker in msg for marker in _DNS_LOOKUP_MARKERS):
+            return True
+        curr = curr.__cause__ or curr.__context__
+    return False
 
 
 def is_dns_or_connect_error(exc: BaseException) -> bool:
@@ -138,19 +187,87 @@ def is_dns_or_connect_error(exc: BaseException) -> bool:
 
 
 class ProviderCircuitBreaker:
-    """Per-job circuit breaker pausing a provider after repeated DNS/connection failures."""
+    """Per-job circuit breaker handling DNS/connection pauses and HTTP 429 cooldown windows."""
 
-    def __init__(self, *, max_connection_failures: int = 2) -> None:
+    def __init__(
+        self,
+        *,
+        max_connection_failures: int = 2,
+        rate_limit_cooldown_sec: float = 65.0,
+        max_rate_limit_bursts: int = 2,
+        clock_fn: Optional[Callable[[], float]] = None,
+    ) -> None:
         self._max_failures = max(1, max_connection_failures)
+        self._rate_limit_cooldown_sec = max(1.0, float(rate_limit_cooldown_sec))
+        self._max_rate_limit_bursts = max(1, int(max_rate_limit_bursts))
+        self._clock_fn = clock_fn or time.monotonic
         self._lock = threading.Lock()
         self._failure_counts: dict[MediaProvider, int] = {}
         self._paused: set[MediaProvider] = set()
         self._single_errors: dict[MediaProvider, str] = {}
         self._pause_warnings: dict[MediaProvider, str] = {}
+        self._cooldown_until: dict[MediaProvider, float] = {}
+        self._rate_limit_bursts: dict[MediaProvider, int] = {}
+        self._rate_limit_warnings: dict[MediaProvider, list[str]] = {}
 
     def is_paused(self, provider: MediaProvider) -> bool:
         with self._lock:
-            return provider in self._paused
+            if provider in self._paused:
+                return True
+            deadline = self._cooldown_until.get(provider)
+            if deadline is not None:
+                if float(self._clock_fn()) < deadline:
+                    return True
+                self._cooldown_until.pop(provider, None)
+            return False
+
+    def record_rate_limit(
+        self,
+        provider: MediaProvider,
+        *,
+        retry_after_sec: Optional[float] = None,
+        default_cooldown_sec: Optional[float] = None,
+    ) -> tuple[bool, float]:
+        """Record an HTTP 429 burst; cooldown first burst without double-counting concurrent 429s, pause permanently on max bursts."""
+        with self._lock:
+            if provider in self._paused:
+                return (True, 0.0)
+            now = float(self._clock_fn())
+            active_deadline = self._cooldown_until.get(provider, 0.0)
+            if now < active_deadline:
+                return (False, max(0.0, active_deadline - now))
+
+            bursts = self._rate_limit_bursts.get(provider, 0) + 1
+            self._rate_limit_bursts[provider] = bursts
+            cooldown_sec = (
+                float(retry_after_sec)
+                if (retry_after_sec is not None and retry_after_sec > 0)
+                else float(
+                    default_cooldown_sec
+                    if default_cooldown_sec is not None
+                    else self._rate_limit_cooldown_sec
+                )
+            )
+            bucket = self._rate_limit_warnings.setdefault(provider, [])
+            if bursts >= self._max_rate_limit_bursts:
+                self._paused.add(provider)
+                self._cooldown_until.pop(provider, None)
+                msg = (
+                    f"{provider} paused for the rest of this job after "
+                    f"{bursts} HTTP 429 rate-limit bursts."
+                )
+                if msg not in bucket:
+                    bucket.append(msg)
+                return (True, 0.0)
+
+            self._cooldown_until[provider] = now + cooldown_sec
+            msg = (
+                f"{provider} rate-limited (HTTP 429); pausing {provider} for "
+                f"{int(round(cooldown_sec))}s before retrying."
+            )
+            if msg not in bucket:
+                bucket.append(msg)
+            return (False, cooldown_sec)
 
     def record_connection_failure(self, provider: MediaProvider, error_text: str) -> bool:
         """Record a DNS/connect error; returns True once threshold pauses the provider."""
@@ -158,6 +275,17 @@ class ProviderCircuitBreaker:
         with self._lock:
             if provider in self._paused:
                 return True
+            if provider == "wikimedia" and is_dns_lookup_error(error_text):
+                self._failure_counts[provider] = self._failure_counts.get(provider, 0) + 1
+                self._paused.add(provider)
+                self._single_errors.pop(provider, None)
+                self._pause_warnings[provider] = (
+                    "Wikimedia paused for this job: DNS resolution failed for "
+                    "commons.wikimedia.org (try switching DNS to Cloudflare 1.1.1.1 "
+                    "or Google 8.8.8.8); falling back to Pixabay/Pexels/Unsplash/Openverse photos."
+                )
+                return True
+
             count = self._failure_counts.get(provider, 0) + 1
             self._failure_counts[provider] = count
             if count >= self._max_failures:
@@ -175,12 +303,14 @@ class ProviderCircuitBreaker:
             return False
 
     def collect_warnings(self) -> list[str]:
-        """Return one concise deduplicated warning per affected provider."""
+        """Return concise deduplicated warnings per affected provider."""
         with self._lock:
             warnings = list(self._pause_warnings.values())
             for provider, msg in self._single_errors.items():
                 if provider not in self._paused:
                     warnings.append(msg)
+            for messages in self._rate_limit_warnings.values():
+                warnings.extend(messages)
             return list(dict.fromkeys(warnings))
 
 
@@ -231,6 +361,32 @@ def _parse_retry_after(header_value: Optional[str], attempt: int) -> float:
         except ValueError:
             pass
     return min(4.0, 0.5 * (2**attempt))
+
+
+def _parse_retry_after_cooldown(
+    header_value: Optional[str],
+    *,
+    default_sec: float = 65.0,
+    max_sec: float = 300.0,
+) -> float:
+    if header_value:
+        raw = header_value.strip()
+        if raw:
+            try:
+                seconds = float(raw)
+                if seconds > 0:
+                    return min(max_sec, max(1.0, seconds))
+            except ValueError:
+                try:
+                    dt = email.utils.parsedate_to_datetime(raw)
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    delta = (dt - datetime.now(timezone.utc)).total_seconds()
+                    if delta > 0:
+                        return min(max_sec, max(1.0, delta))
+                except (TypeError, ValueError):
+                    pass
+    return default_sec
 
 
 async def _get_json_with_retry(
@@ -301,6 +457,22 @@ async def _get_json_with_retry(
                 await sleep_fn(_parse_retry_after(None, attempt))
                 continue
             raise RuntimeError(last_error or f"{provider} network error.")
+
+        if response.status_code == 429 and provider == "openverse" and circuit_breaker is not None:
+            retry_after = _parse_retry_after_cooldown(
+                response.headers.get("Retry-After"),
+                default_sec=65.0,
+            )
+            permanent, applied = circuit_breaker.record_rate_limit(
+                provider,
+                retry_after_sec=retry_after,
+                default_cooldown_sec=65.0,
+            )
+            raise ProviderRateLimitedError(
+                provider,
+                retry_after_sec=applied,
+                permanent=permanent,
+            )
 
         if response.status_code in (429, 503):
             delay = _parse_retry_after(response.headers.get("Retry-After"), attempt)

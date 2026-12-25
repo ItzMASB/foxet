@@ -137,7 +137,7 @@ const FALLBACK_AI_SLOTS: PublicAIProviderSlot[] = [
     configured: false,
     masked_key: null,
     model: null,
-    resolved_model: "openai/gpt-oss-20b",
+    resolved_model: "llama-3.3-70b-versatile",
     base_url: null,
   },
   {

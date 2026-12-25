@@ -6,6 +6,7 @@ import asyncio
 import os
 from pathlib import Path
 import re
+import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Optional
 from urllib.parse import urlparse
@@ -51,6 +52,7 @@ from app.services.photo_providers import (
     ProviderCircuitBreaker,
     ProviderConnectionError,
     ProviderPausedError,
+    ProviderRateLimitedError,
     is_dns_or_connect_error,
     is_non_photo_or_artwork,
     scene_requests_artwork,
@@ -370,6 +372,7 @@ class MediaSearchService:
         max_concurrency_per_provider: int = 3,
         cache_dir: Optional[Path] = None,
         media_library: Optional[MediaLibraryService] = None,
+        clock_fn: Optional[Callable[[], float]] = None,
     ) -> None:
         self._http_client = http_client
         self._sleep_fn = sleep_fn or asyncio.sleep
@@ -379,6 +382,7 @@ class MediaSearchService:
         self._max_concurrency = max(1, max_concurrency_per_provider)
         self._cache_dir = cache_dir
         self._media_library = media_library
+        self._clock_fn = clock_fn or time.monotonic
 
     async def _request_with_retry(
         self,
@@ -566,7 +570,10 @@ class MediaSearchService:
         permanent_disabled_pixabay_slot_ids: set[str] = set()
         pixabay_slot_reset_at: dict[str, float] = {}
         pixabay_wait_lock = asyncio.Lock()
-        circuit_breaker = ProviderCircuitBreaker(max_connection_failures=2)
+        circuit_breaker = ProviderCircuitBreaker(
+            max_connection_failures=2,
+            clock_fn=self._clock_fn,
+        )
         providers_used: set[MediaProvider] = set()
         all_providers: tuple[MediaProvider, ...] = (
             "coverr",
@@ -617,7 +624,12 @@ class MediaSearchService:
 
             task = asyncio.ensure_future(coro_factory())
             query_cache[key] = task
-            return await task
+            try:
+                return await task
+            except BaseException:
+                if query_cache.get(key) is task:
+                    query_cache.pop(key, None)
+                raise
 
         async def _query_pixabay_payload(
             client: httpx.AsyncClient,
@@ -1048,10 +1060,16 @@ class MediaSearchService:
                     and pixabay_disk_cache.get(photo_query, media_type=f"photo:{settings.format}") is not None
                 )
             )
+            wikimedia_unavailable_for_photos = (
+                include_photos
+                and enable_real_photos
+                and wiki_count_before == 0
+                and circuit_breaker.is_paused("wikimedia")
+            )
             should_query_pixabay_photos = (
                 include_photos
                 and enable_real_photos
-                and (include_pixabay_photos or _custom_search_mode)
+                and (include_pixabay_photos or _custom_search_mode or wikimedia_unavailable_for_photos)
                 and bool(active_pixabay_slots)
                 and (has_usable_pixabay_slot or has_cached_pixabay_photo)
                 and "pixabay" not in disabled_providers

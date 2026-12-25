@@ -588,6 +588,7 @@ def test_cuda_auto_fallback_to_cpu_and_nvenc_command_ordering(
 
     assert seen_attempts == [
         ("cuda", "int8_float16"),
+        ("cuda", "int8"),
         ("cuda", "float16"),
         ("cpu", "int8"),
     ]
@@ -596,9 +597,26 @@ def test_cuda_auto_fallback_to_cpu_and_nvenc_command_ordering(
     assert len(result.words) == 2
     assert any("cpu (int8)" in w for w in result.warnings)
 
-    # Verify h264_nvenc command puts -c:v h264_nvenc before encoder quality flags
+    # Verify h264_nvenc command puts -c:v h264_nvenc before Turing encoder quality flags
     nvenc_args = encoder_quality_args("h264_nvenc")
-    assert nvenc_args == ["-preset", "p4", "-rc", "vbr", "-cq", "23", "-b:v", "0", "-pix_fmt", "yuv420p"]
+    assert nvenc_args == [
+        "-preset",
+        "p4",
+        "-tune",
+        "hq",
+        "-rc",
+        "vbr",
+        "-cq",
+        "21",
+        "-b:v",
+        "0",
+        "-spatial-aq",
+        "1",
+        "-bf",
+        "2",
+        "-pix_fmt",
+        "yuv420p",
+    ]
 
     clip = MediaClip(
         id="coverr:1",

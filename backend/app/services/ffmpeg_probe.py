@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -110,12 +111,40 @@ def encoder_quality_args(encoder: str) -> list[str]:
     if encoder == "libx264":
         return ["-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p"]
     if encoder == "h264_nvenc":
-        return ["-preset", "p4", "-rc", "vbr", "-cq", "23", "-b:v", "0", "-pix_fmt", "yuv420p"]
+        return [
+            "-preset",
+            "p4",
+            "-tune",
+            "hq",
+            "-rc",
+            "vbr",
+            "-cq",
+            "21",
+            "-b:v",
+            "0",
+            "-spatial-aq",
+            "1",
+            "-bf",
+            "2",
+            "-pix_fmt",
+            "yuv420p",
+        ]
     if encoder == "h264_qsv":
         return ["-preset", "veryfast", "-global_quality", "23", "-pix_fmt", "nv12"]
     if encoder == "h264_videotoolbox":
         return ["-q:v", "65", "-pix_fmt", "yuv420p"]
     return ["-pix_fmt", "yuv420p"]
+
+
+def resolve_export_max_workers(
+    primary_encoder: str,
+    *,
+    safe_single_thread: bool = False,
+) -> int:
+    """Use 2 parallel workers on Turing h264_nvenc; stay single-worker on CPU libx264 or safe mode."""
+    if safe_single_thread:
+        return 1
+    return 2 if primary_encoder == "h264_nvenc" else 1
 
 
 def _default_run_subprocess(
@@ -326,7 +355,7 @@ def benchmark_h264_encoders(
     ffmpeg_version = health.version or "unknown"
     cpu_sig = cpu_signature()
     enc_sig = ",".join(sorted(health.available_h264_encoders))
-    cache_key = f"v2|{ffmpeg_version}|{cpu_sig}|threads1={health.safe_single_thread}|enc={enc_sig}"
+    cache_key = f"v3|{ffmpeg_version}|{cpu_sig}|threads1={health.safe_single_thread}|enc={enc_sig}"
     now = datetime.now(timezone.utc)
 
     if not force and config.ffmpeg_cache_file.exists():
@@ -415,7 +444,7 @@ def benchmark_h264_encoders(
 
 
 class EncoderSession:
-    """Tracks per-export encoder failures, drops failing encoders after 2 strikes, and keeps libx264 last."""
+    """Thread-safe tracker for per-export encoder failures, dropping failing encoders after 2 strikes and keeping libx264 last."""
 
     def __init__(self, ranked_encoders: list[str], max_failures_before_drop: int = 2) -> None:
         ordered = list(dict.fromkeys(ranked_encoders))
@@ -423,6 +452,7 @@ class EncoderSession:
             ordered.append("libx264")
         self._ranked_encoders = ordered
         self._max_failures = max(1, max_failures_before_drop)
+        self._lock = threading.Lock()
         self.failures: dict[str, int] = {}
         self.dropped: list[str] = []
 
@@ -432,24 +462,31 @@ class EncoderSession:
 
     def candidates_for_clip(self) -> list[str]:
         """Return active encoders in priority order, always preserving libx264 as last resort."""
-        active = [
-            enc
-            for enc in self._ranked_encoders
-            if enc not in self.dropped or enc == "libx264"
-        ]
-        if "libx264" not in active:
-            active.append("libx264")
-        return active
+        with self._lock:
+            active = [
+                enc
+                for enc in self._ranked_encoders
+                if enc not in self.dropped or enc == "libx264"
+            ]
+            if "libx264" not in active:
+                active.append("libx264")
+            return active
 
     def record_failure(self, encoder: str) -> bool:
         """Record an encoder failure; returns True if the encoder was dropped for the session."""
-        count = self.failures.get(encoder, 0) + 1
-        self.failures[encoder] = count
-        if (
-            encoder != "libx264"
-            and count >= self._max_failures
-            and encoder not in self.dropped
-        ):
-            self.dropped.append(encoder)
-            return True
-        return False
+        with self._lock:
+            count = self.failures.get(encoder, 0) + 1
+            self.failures[encoder] = count
+            if (
+                encoder != "libx264"
+                and count >= self._max_failures
+                and encoder not in self.dropped
+            ):
+                self.dropped.append(encoder)
+                return True
+            return False
+
+    def snapshot_state(self) -> tuple[dict[str, int], list[str]]:
+        """Return a thread-safe snapshot of (failures, dropped)."""
+        with self._lock:
+            return dict(self.failures), list(self.dropped)

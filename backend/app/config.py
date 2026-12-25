@@ -24,7 +24,7 @@ AVAILABLE_GEMINI_MODELS: tuple[str, ...] = (
     "gemini-4-hydrogen",
 )
 DEFAULT_OPENROUTER_MODEL = "openrouter/free"
-DEFAULT_GROQ_MODEL = "openai/gpt-oss-20b"
+DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
 DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 DEFAULT_VISUAL_SCORING_MODE = "full"
 DEFAULT_LOCAL_VLM_URL = os.getenv("FOXET_LOCAL_VLM_URL", "").strip() or None

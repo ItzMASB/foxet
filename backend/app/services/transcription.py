@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import gc
 import logging
+import sys
 import threading
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -91,16 +93,42 @@ def _default_whisper_model_factory(
     )
 
 
+def _default_batched_pipeline_factory(model: Any) -> Any:
+    from faster_whisper import BatchedInferencePipeline, WhisperModel
+
+    if isinstance(model, WhisperModel):
+        return BatchedInferencePipeline(model=model)
+    return None
+
+
+def _default_cuda_cache_clear() -> None:
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None:
+        return
+    cuda = getattr(torch_mod, "cuda", None)
+    if cuda is None:
+        return
+    try:
+        if cuda.is_available():
+            cuda.empty_cache()
+    except Exception:
+        pass
+
+
 class FasterWhisperTranscriber:
-    """Hardware-aware wrapper around faster-whisper with automatic CUDA -> CPU fallback."""
+    """Hardware-aware wrapper around faster-whisper with batched CUDA, fallback chain, and VRAM release."""
 
     def __init__(
         self,
         config: AppConfig,
         model_factory: Optional[Callable[..., Any]] = None,
+        batched_pipeline_factory: Optional[Callable[[Any], Any]] = None,
+        cuda_cache_clear_fn: Optional[Callable[[], None]] = None,
     ) -> None:
         self._config = config
         self._model_factory = model_factory or _default_whisper_model_factory
+        self._batched_pipeline_factory = batched_pipeline_factory or _default_batched_pipeline_factory
+        self._cuda_cache_clear_fn = cuda_cache_clear_fn or _default_cuda_cache_clear
         self._model: Any = None
         self._runtime: Optional[WhisperRuntimeConfig] = None
         self._lock = threading.Lock()
@@ -110,6 +138,18 @@ class FasterWhisperTranscriber:
         if self._runtime is None:
             self._runtime = self._config.resolve_whisper_runtime()
         return self._runtime
+
+    def release_model(self) -> None:
+        """Unload cached Whisper model weights and free GPU VRAM while preserving runtime metadata."""
+        with self._lock:
+            model = self._model
+            self._model = None
+        del model
+        gc.collect()
+        try:
+            self._cuda_cache_clear_fn()
+        except Exception:
+            pass
 
     def _get_or_load_model(self, runtime: Optional[WhisperRuntimeConfig] = None) -> Any:
         with self._lock:
@@ -128,23 +168,28 @@ class FasterWhisperTranscriber:
         primary = self._config.resolve_whisper_runtime()
         attempts: list[WhisperRuntimeConfig] = [primary]
         if primary.device == "cuda":
-            if primary.compute_type != "float16" and not (
-                self._config.whisper_compute_type or ""
-            ).strip():
+            seen: set[tuple[str, str]] = {(primary.device, primary.compute_type)}
+            if not (self._config.whisper_compute_type or "").strip():
+                for candidate_type in ("int8_float16", "int8", "float16"):
+                    key = ("cuda", candidate_type)
+                    if key not in seen:
+                        seen.add(key)
+                        attempts.append(
+                            WhisperRuntimeConfig(
+                                device="cuda",
+                                compute_type=candidate_type,
+                                cpu_threads=primary.cpu_threads,
+                            )
+                        )
+            cpu_key = ("cpu", "int8")
+            if cpu_key not in seen:
                 attempts.append(
                     WhisperRuntimeConfig(
-                        device="cuda",
-                        compute_type="float16",
+                        device="cpu",
+                        compute_type="int8",
                         cpu_threads=primary.cpu_threads,
                     )
                 )
-            attempts.append(
-                WhisperRuntimeConfig(
-                    device="cpu",
-                    compute_type="int8",
-                    cpu_threads=primary.cpu_threads,
-                )
-            )
         return attempts
 
     def transcribe(
@@ -153,7 +198,7 @@ class FasterWhisperTranscriber:
         *,
         progress_callback: Optional[Callable[[int, int, Optional[float], Optional[str]], None]] = None,
     ) -> TranscriptResult:
-        """Transcribe an MP3/WAV file locally with word-level timestamps."""
+        """Transcribe an MP3/WAV file locally with word-level timestamps and guaranteed VRAM cleanup."""
         if not audio_path.exists():
             raise TranscriptionError(f"Audio file not found at {audio_path}.")
 
@@ -163,55 +208,79 @@ class FasterWhisperTranscriber:
         info: Any = None
         last_exc: Optional[Exception] = None
 
-        for idx, runtime in enumerate(attempt_runtimes):
-            try:
-                model = self._get_or_load_model(runtime)
-                segments_iter, info = model.transcribe(str(audio_path), word_timestamps=True)
-                info_duration = float(getattr(info, "duration", 0.0) or 0.0)
-                total_sec_units = max(1, int(round(info_duration))) if info_duration > 0 else 0
-                eta_tracker = (
-                    StageEtaTracker(total_items=total_sec_units, min_samples=2)
-                    if total_sec_units > 0
-                    else None
-                )
-                last_reported_sec = 0
-                collected_segments: list[Any] = []
-                for seg in segments_iter:
-                    collected_segments.append(seg)
-                    if progress_callback is not None and eta_tracker is not None and total_sec_units > 0:
-                        seg_end = min(
-                            total_sec_units,
-                            max(last_reported_sec, int(round(float(getattr(seg, "end", 0.0) or 0.0)))),
-                        )
-                        if seg_end > last_reported_sec:
-                            delta_sec = seg_end - last_reported_sec
-                            last_reported_sec = seg_end
-                            eta_sec = eta_tracker.record_completion(delta_sec)
-                            progress_callback(
-                                eta_tracker.completed_items,
-                                total_sec_units,
-                                eta_sec,
-                                f"Transcribed {seg_end}s / {total_sec_units}s of voiceover...",
+        try:
+            for idx, runtime in enumerate(attempt_runtimes):
+                batched: Any = None
+                try:
+                    model = self._get_or_load_model(runtime)
+                    if runtime.device == "cuda":
+                        batched = self._batched_pipeline_factory(model)
+                        if batched is not None:
+                            segments_iter, info = batched.transcribe(
+                                str(audio_path),
+                                batch_size=8,
+                                vad_filter=True,
+                                word_timestamps=True,
                             )
-                segments = collected_segments
-                last_exc = None
-                break
-            except TranscriptionError:
-                raise
-            except Exception as exc:
-                last_exc = exc
-                with self._lock:
-                    self._model = None
-                if idx + 1 < len(attempt_runtimes):
-                    next_rt = attempt_runtimes[idx + 1]
-                    msg = (
-                        f"Whisper {runtime.device} ({runtime.compute_type}) failed ({exc}); "
-                        f"automatically falling back to {next_rt.device} ({next_rt.compute_type})."
+                        else:
+                            segments_iter, info = model.transcribe(
+                                str(audio_path),
+                                word_timestamps=True,
+                            )
+                    else:
+                        segments_iter, info = model.transcribe(
+                            str(audio_path),
+                            word_timestamps=True,
+                        )
+                    info_duration = float(getattr(info, "duration", 0.0) or 0.0)
+                    total_sec_units = max(1, int(round(info_duration))) if info_duration > 0 else 0
+                    eta_tracker = (
+                        StageEtaTracker(total_items=total_sec_units, min_samples=2)
+                        if total_sec_units > 0
+                        else None
                     )
-                    logger.warning(msg)
-                    warnings.append(msg)
-                    continue
-                raise TranscriptionError(f"Local Whisper transcription failed: {exc}") from exc
+                    last_reported_sec = 0
+                    collected_segments: list[Any] = []
+                    for seg in segments_iter:
+                        collected_segments.append(seg)
+                        if progress_callback is not None and eta_tracker is not None and total_sec_units > 0:
+                            seg_end = min(
+                                total_sec_units,
+                                max(last_reported_sec, int(round(float(getattr(seg, "end", 0.0) or 0.0)))),
+                            )
+                            if seg_end > last_reported_sec:
+                                delta_sec = seg_end - last_reported_sec
+                                last_reported_sec = seg_end
+                                eta_sec = eta_tracker.record_completion(delta_sec)
+                                progress_callback(
+                                    eta_tracker.completed_items,
+                                    total_sec_units,
+                                    eta_sec,
+                                    f"Transcribed {seg_end}s / {total_sec_units}s of voiceover...",
+                                )
+                    segments = collected_segments
+                    last_exc = None
+                    break
+                except TranscriptionError:
+                    raise
+                except Exception as exc:
+                    last_exc = exc
+                    batched = None
+                    self.release_model()
+                    if idx + 1 < len(attempt_runtimes):
+                        next_rt = attempt_runtimes[idx + 1]
+                        msg = (
+                            f"Whisper {runtime.device} ({runtime.compute_type}) failed ({exc}); "
+                            f"automatically falling back to {next_rt.device} ({next_rt.compute_type})."
+                        )
+                        logger.warning(msg)
+                        warnings.append(msg)
+                        continue
+                    raise TranscriptionError(f"Local Whisper transcription failed: {exc}") from exc
+                finally:
+                    batched = None
+        finally:
+            self.release_model()
 
         if last_exc is not None:
             raise TranscriptionError(f"Local Whisper transcription failed: {last_exc}") from last_exc

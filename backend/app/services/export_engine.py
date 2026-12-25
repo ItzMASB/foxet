@@ -26,7 +26,7 @@ from app.models.exports import (
     ExportZipResponse,
     FFmpegHealthReport,
 )
-from app.models.timeline import MediaClip, Timeline
+from app.models.timeline import MediaClip, Scene, Timeline
 from app.services.eta import StageEtaTracker
 from app.services.export_artifacts import (
     write_captions_srt,
@@ -37,6 +37,7 @@ from app.services.ffmpeg_probe import (
     EncoderSession,
     benchmark_h264_encoders,
     probe_ffmpeg_health,
+    resolve_export_max_workers,
 )
 from app.services.media_cutter import (
     ExportCancelledError,
@@ -90,7 +91,7 @@ class ExportManager:
         self._export_projects: dict[str, str] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._cancel_events: dict[str, asyncio.Event] = {}
-        self._active_procs: dict[str, asyncio.subprocess.Process] = {}
+        self._active_procs: dict[str, set[asyncio.subprocess.Process]] = {}
 
     async def get_ffmpeg_health(self, *, recheck: bool = False) -> FFmpegHealthReport:
         """Return cached FFmpegHealthReport or run a fresh probe when requested."""
@@ -212,12 +213,12 @@ class ExportManager:
         if cancel_event is not None:
             cancel_event.set()
 
-        proc = self._active_procs.get(export_id)
-        if proc is not None and proc.returncode is None:
-            try:
-                proc.terminate()
-            except (ProcessLookupError, OSError):
-                pass
+        for proc in list(self._active_procs.get(export_id) or ()):
+            if proc.returncode is None:
+                try:
+                    proc.terminate()
+                except (ProcessLookupError, OSError):
+                    pass
 
         status.status = "cancelled"
         status.error = "Export cancelled by user."
@@ -302,11 +303,25 @@ class ExportManager:
         audio_dir.mkdir(parents=True, exist_ok=True)
         work_dir.mkdir(parents=True, exist_ok=True)
 
-        def _register_proc(proc: Optional[asyncio.subprocess.Process]) -> None:
-            if proc is None:
-                self._active_procs.pop(export_id, None)
-            else:
-                self._active_procs[export_id] = proc
+        self._active_procs[export_id] = set()
+
+        def _make_worker_registrar() -> Callable[[Optional[asyncio.subprocess.Process]], None]:
+            current_proc: list[Optional[asyncio.subprocess.Process]] = [None]
+
+            def _register(proc: Optional[asyncio.subprocess.Process]) -> None:
+                proc_set = self._active_procs.setdefault(export_id, set())
+                prev = current_proc[0]
+                if proc is None:
+                    if prev is not None:
+                        proc_set.discard(prev)
+                        current_proc[0] = None
+                else:
+                    if prev is not None:
+                        proc_set.discard(prev)
+                    current_proc[0] = proc
+                    proc_set.add(proc)
+
+            return _register
 
         def _mark_failed(message: str) -> None:
             now = _utcnow()
@@ -350,13 +365,15 @@ class ExportManager:
             status.updated_at = _utcnow()
             self._project_store.save_export_status(status)
 
-            clip_filenames: list[str] = []
+            clip_filenames_by_idx: list[Optional[str]] = [None] * len(timeline.scenes)
             used_clips_by_scene_id: dict[str, Optional[MediaClip]] = {}
             filler_scene_ids: set[str] = set()
             attempted_real_clips = sum(
                 1 for scene in timeline.scenes if scene.selected_clip is not None
             )
             rendered_real_clips = 0
+            completed_count = 0
+            cancelled_flag = False
             eta_tracker = StageEtaTracker(
                 total_items=len(timeline.scenes),
                 alpha=0.3,
@@ -364,109 +381,149 @@ class ExportManager:
             )
             warnings: list[str] = list(status.warnings)
 
+            primary_encoder = encoder_session.candidates_for_clip()[0]
+            max_workers = (
+                min(
+                    len(timeline.scenes),
+                    resolve_export_max_workers(
+                        primary_encoder,
+                        safe_single_thread=health.safe_single_thread,
+                    ),
+                )
+                if timeline.scenes
+                else 0
+            )
+            work_queue: asyncio.Queue[tuple[int, Scene]] = asyncio.Queue()
             for idx, scene in enumerate(timeline.scenes):
-                if cancel_event is not None and cancel_event.is_set():
-                    _mark_cancelled()
-                    return
+                work_queue.put_nowait((idx, scene))
 
-                clip_rel_path = f"clips/{idx + 1:03d}.mp4"
-                clip_out_path = clips_dir / f"{idx + 1:03d}.mp4"
-                status.current_scene_id = scene.id
-                status.active_encoder = encoder_session.candidates_for_clip()[0]
-                status.updated_at = _utcnow()
-                self._project_store.save_export_status(status)
+            async def _clip_worker(worker_id: int) -> None:
+                nonlocal completed_count, rendered_real_clips, cancelled_flag
+                worker_register = _make_worker_registrar()
 
-                t0 = time.perf_counter()
-                outcome = await render_scene_clip(
-                    scene=scene,
-                    output_path=clip_out_path,
-                    work_dir=work_dir,
-                    ffmpeg_bin=health.ffmpeg_path,
-                    ffprobe_bin=health.ffprobe_path,
-                    video_format=timeline.settings.format,
-                    resolution_preset=status.resolution_preset,
-                    fps=status.fps,
-                    safe_single_thread=health.safe_single_thread,
-                    encoder_session=encoder_session,
-                    http_client=self._http_client,
-                    cancel_event=cancel_event,
-                    register_process=_register_proc,
-                    coverr_api_key=coverr_api_key,
-                    projects_dir=self._config.projects_dir,
-                )
-                clip_elapsed = max(0.01, time.perf_counter() - t0)
-                eta_val = eta_tracker.record_completion(
-                    items=1,
-                    active_duration_sec=clip_elapsed,
-                )
+                while True:
+                    if cancelled_flag or (cancel_event is not None and cancel_event.is_set()):
+                        cancelled_flag = True
+                        return
+                    if worker_id > 0 and encoder_session.candidates_for_clip()[0] != "h264_nvenc":
+                        # Automatically shed extra worker if h264_nvenc fails over to CPU libx264.
+                        return
+                    try:
+                        idx, scene = work_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        return
 
-                clip_filenames.append(clip_rel_path)
-                used_clips_by_scene_id[scene.id] = outcome.used_clip
-                if outcome.real_clip_rendered:
-                    rendered_real_clips += 1
-                    if (
-                        self._media_library is not None
-                        and outcome.used_clip is not None
-                        and outcome.downloaded_path is not None
-                    ):
-                        src_type = (
-                            "user_uploaded"
-                            if outcome.used_clip.provider == "local"
-                            else (
-                                "custom_selected"
-                                if scene.visual_query_source == "user_edited"
-                                else "ai_verified"
-                            )
+                    clip_rel_path = f"clips/{idx + 1:03d}.mp4"
+                    clip_out_path = clips_dir / f"{idx + 1:03d}.mp4"
+                    status.current_scene_id = scene.id
+                    status.active_encoder = encoder_session.candidates_for_clip()[0]
+                    status.updated_at = _utcnow()
+                    self._project_store.save_export_status(status)
+
+                    try:
+                        outcome = await render_scene_clip(
+                            scene=scene,
+                            output_path=clip_out_path,
+                            work_dir=work_dir,
+                            ffmpeg_bin=health.ffmpeg_path,  # type: ignore[arg-type]
+                            ffprobe_bin=health.ffprobe_path,  # type: ignore[arg-type]
+                            video_format=timeline.settings.format,
+                            resolution_preset=status.resolution_preset,
+                            fps=status.fps,
+                            safe_single_thread=health.safe_single_thread,
+                            encoder_session=encoder_session,
+                            http_client=self._http_client,
+                            cancel_event=cancel_event,
+                            register_process=worker_register,
+                            coverr_api_key=coverr_api_key,
+                            projects_dir=self._config.projects_dir,
                         )
-                        clip_score = float(
-                            scene.match_score
-                            if scene.match_score is not None
-                            else outcome.used_clip.match_score
-                        )
-                        try:
-                            await asyncio.to_thread(
-                                self._media_library.cache_and_register_export_asset,
-                                project_id=timeline.project.id,
-                                source_file=outcome.downloaded_path,
-                                clip=outcome.used_clip,
-                                scene_query=scene.visual_query,
-                                story_theme=timeline.metadata.story_theme,
-                                match_score=clip_score,
-                                source_type=src_type,
+                    except ExportCancelledError:
+                        cancelled_flag = True
+                        return
+
+                    clip_filenames_by_idx[idx] = clip_rel_path
+                    used_clips_by_scene_id[scene.id] = outcome.used_clip
+                    if outcome.real_clip_rendered:
+                        rendered_real_clips += 1
+                        if (
+                            self._media_library is not None
+                            and outcome.used_clip is not None
+                            and outcome.downloaded_path is not None
+                        ):
+                            src_type = (
+                                "user_uploaded"
+                                if outcome.used_clip.provider == "local"
+                                else (
+                                    "custom_selected"
+                                    if scene.visual_query_source == "user_edited"
+                                    else "ai_verified"
+                                )
                             )
-                        except Exception as lib_exc:
-                            logger.debug("Media library indexing skipped for %s: %s", scene.id, lib_exc)
-                if outcome.used_black_filler:
-                    filler_scene_ids.add(scene.id)
-                    status.black_filler_count += 1
-                    logger.warning(
-                        "Export %s scene %s fell back to black filler: %s",
-                        export_id,
-                        scene.id,
-                        "; ".join(outcome.warnings) or "no qualifying clip",
+                            clip_score = float(
+                                scene.match_score
+                                if scene.match_score is not None
+                                else outcome.used_clip.match_score
+                            )
+                            try:
+                                await asyncio.to_thread(
+                                    self._media_library.cache_and_register_export_asset,
+                                    project_id=timeline.project.id,
+                                    source_file=outcome.downloaded_path,
+                                    clip=outcome.used_clip,
+                                    scene_query=scene.visual_query,
+                                    story_theme=timeline.metadata.story_theme,
+                                    match_score=clip_score,
+                                    source_type=src_type,
+                                )
+                            except Exception as lib_exc:
+                                logger.debug("Media library indexing skipped for %s: %s", scene.id, lib_exc)
+                    if outcome.used_black_filler:
+                        filler_scene_ids.add(scene.id)
+                        status.black_filler_count += 1
+                        logger.warning(
+                            "Export %s scene %s fell back to black filler: %s",
+                            export_id,
+                            scene.id,
+                            "; ".join(outcome.warnings) or "no qualifying clip",
+                        )
+                        if scene.selected_clip is not None:
+                            status.failed_clips += 1
+
+                    warnings.extend(outcome.warnings)
+                    completed_count += 1
+                    eta_val = eta_tracker.record_completion(items=1)
+                    enc_failures, enc_dropped = encoder_session.snapshot_state()
+                    status.completed_clips = completed_count
+                    status.eta_sec = eta_val
+                    status.eta_seconds = eta_val
+                    status.progress_percent = (
+                        int(round((status.completed_clips / max(1, status.total_clips)) * 90))
+                        if status.total_clips > 0
+                        else 90
                     )
-                    if scene.selected_clip is not None:
-                        status.failed_clips += 1
+                    status.active_encoder = outcome.encoder_used
+                    status.encoder_failures = enc_failures
+                    status.dropped_encoders = enc_dropped
+                    status.warnings = list(dict.fromkeys(warnings))
+                    status.updated_at = _utcnow()
+                    self._project_store.save_export_status(status)
 
-                warnings.extend(outcome.warnings)
-                status.completed_clips = idx + 1
-                status.eta_sec = eta_val
-                status.eta_seconds = eta_val
-                status.progress_percent = (
-                    int(round((status.completed_clips / max(1, status.total_clips)) * 90))
-                    if status.total_clips > 0
-                    else 90
-                )
-                status.active_encoder = outcome.encoder_used
-                status.encoder_failures = dict(encoder_session.failures)
-                status.dropped_encoders = list(encoder_session.dropped)
-                status.warnings = list(dict.fromkeys(warnings))
-                status.updated_at = _utcnow()
-                self._project_store.save_export_status(status)
+            if max_workers > 0:
+                worker_tasks = [
+                    asyncio.create_task(
+                        _clip_worker(worker_id),
+                        name=f"foxet-{export_id}-w{worker_id}",
+                    )
+                    for worker_id in range(max_workers)
+                ]
+                await asyncio.gather(*worker_tasks)
 
-            if cancel_event is not None and cancel_event.is_set():
+            if cancelled_flag or (cancel_event is not None and cancel_event.is_set()):
                 _mark_cancelled()
                 return
+
+            clip_filenames = [rel for rel in clip_filenames_by_idx if rel is not None]
 
             # Never silently succeed if every scene with a selected clip failed and fell back to black filler.
             if attempted_real_clips > 0 and rendered_real_clips == 0:

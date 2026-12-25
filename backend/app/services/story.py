@@ -9,7 +9,7 @@ from collections import Counter, deque
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.config import AppConfig
 from app.models.settings import StoredSettings
@@ -183,6 +183,35 @@ class StorySceneQuery(BaseModel):
     preferred_media_type: Optional[PreferredMediaType] = None
     prefers_real_photo: Optional[bool] = None
     entity_focus: Optional[str] = None
+
+    @field_validator("visual_keywords", mode="before")
+    @classmethod
+    def _coerce_visual_keywords(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            cleaned = value.strip()
+            if not cleaned:
+                return []
+            if any(sep in cleaned for sep in (",", ";", "\n", "|")):
+                parts = re.split(r"[,;\n|]+", cleaned)
+                return [p.strip() for p in parts if p.strip()]
+            return [cleaned]
+        if isinstance(value, (list, tuple, set)):
+            out: list[str] = []
+            for item in value:
+                if item is None:
+                    continue
+                text = str(item).strip()
+                if not text:
+                    continue
+                if any(sep in text for sep in (",", ";", "\n")):
+                    out.extend(p.strip() for p in re.split(r"[,;\n]+", text) if p.strip())
+                else:
+                    out.append(text)
+            return out
+        text = str(value).strip()
+        return [text] if text else []
 
     def model_post_init(self, __context: Any) -> None:
         primary = (self.primary_query or "").strip()
@@ -769,6 +798,80 @@ def _rechunk(chunks: deque[list[PacedScene]], max_size: int) -> deque[list[Paced
     return deque(flat[i : i + step] for i in range(0, len(flat), step))
 
 
+async def _execute_batch_with_partial_failover(
+    *,
+    session: LLMRouterSession,
+    target_scenes: list[PacedScene],
+    build_prompt_fn: Callable[[list[PacedScene], bool, Optional[str]], str],
+    system_instruction: str,
+) -> tuple[dict[str, StorySceneQuery], Optional[str], str, Optional[str], list[str]]:
+    """Run a scene batch across AI slots; if a slot returns <50% of requested scenes, cool it down and retry only missing scenes."""
+    collected: dict[str, StorySceneQuery] = {}
+    remaining: list[PacedScene] = list(target_scenes)
+    resolved_theme_out: Optional[str] = None
+    last_provider: str = "gemini"
+    last_model: Optional[str] = None
+    warnings: list[str] = []
+    max_attempts = max(2, len(session.settings.ai_providers) + 1)
+    attempt = 0
+
+    while remaining and attempt < max_attempts:
+        prompt = build_prompt_fn(remaining, attempt > 0, resolved_theme_out)
+        try:
+            batch, slot_id, provider_name, used_model = await session.generate_json(
+                prompt=prompt,
+                response_model=StoryQueryBatch,
+                system_instruction=system_instruction,
+            )
+        except (PayloadTooLargeError, LLMRouterError, Exception) as exc:
+            if attempt == 0:
+                raise
+            warnings.append(
+                f"AI retry for {len(remaining)} missing scene(s) failed ({exc}); "
+                "local keyword extraction will fill remaining scene(s)."
+            )
+            break
+
+        last_provider = provider_name
+        last_model = used_model
+        if not resolved_theme_out and (batch.story_theme or "").strip():
+            resolved_theme_out = " ".join(batch.story_theme.strip().split())
+
+        remaining_ids = {sc.id for sc in remaining}
+        matched_this_attempt = 0
+        for item in batch.scenes:
+            if item.scene_id in remaining_ids and item.scene_id not in collected:
+                collected[item.scene_id] = item
+                matched_this_attempt += 1
+
+        missing = [sc for sc in remaining if sc.id not in collected]
+        if not missing:
+            break
+
+        if matched_this_attempt * 2 < len(remaining):
+            reason = (
+                f"partial batch response ({matched_this_attempt}/{len(remaining)} scenes < 50%)"
+            )
+            session.mark_slot_cooldown_by_id(slot_id, reason)
+            if session.has_usable_text_slots():
+                warnings.append(
+                    f"{provider_name} ({used_model}) returned only "
+                    f"{matched_this_attempt}/{len(remaining)} scenes (<50%); "
+                    f"retrying {len(missing)} missing scene(s) on next healthy AI slot."
+                )
+                remaining = missing
+                attempt += 1
+                continue
+            warnings.append(
+                f"{provider_name} ({used_model}) returned only "
+                f"{matched_this_attempt}/{len(remaining)} scenes (<50%); "
+                "no other healthy AI slot is available for retry."
+            )
+        break
+
+    return collected, resolved_theme_out, last_provider, last_model, warnings
+
+
 class StoryService:
     """Generates theme-locked scene visual queries via multi-failover LLMRouter with local fallback."""
 
@@ -848,14 +951,29 @@ class StoryService:
         try:
             # Fast single-request path for short scripts (preserves single-call behavior unless 413 forces halving).
             if not use_chunked:
-                prompt = _build_story_prompt(full_transcript, scenes, settings)
+                def _build_short_prompt(
+                    subset: list[PacedScene],
+                    is_retry: bool,
+                    captured_theme: Optional[str],
+                ) -> str:
+                    if not is_retry:
+                        return _build_story_prompt(full_transcript, subset, settings)
+                    return _build_story_chunk_prompt(
+                        captured_theme or local_theme,
+                        subset,
+                        settings,
+                    )
+
                 try:
-                    batch, _slot_id, provider_name, used_model = await session.generate_json(
-                        prompt=prompt,
-                        response_model=StoryQueryBatch,
-                        system_instruction=(
-                            "Return valid JSON matching StoryQueryBatch with a global story_theme and concrete 2-4 word visual queries per scene."
-                        ),
+                    items_by_id, ai_theme, provider_name, used_model, pf_warnings = (
+                        await _execute_batch_with_partial_failover(
+                            session=session,
+                            target_scenes=scenes,
+                            build_prompt_fn=_build_short_prompt,
+                            system_instruction=(
+                                "Return valid JSON matching StoryQueryBatch with a global story_theme and concrete 2-4 word visual queries per scene."
+                            ),
+                        )
                     )
                 except PayloadTooLargeError as exc:
                     if len(scenes) > 1:
@@ -900,36 +1018,45 @@ class StoryService:
                         warnings=[*session.warnings, warning],
                     )
                 else:
-                    resolved_theme = " ".join((batch.story_theme or "").strip().split()) or local_theme
+                    resolved_theme = ai_theme or local_theme
                     theme_tokens = _tokenize(resolved_theme)
                     resolved, matched_count, missing_count = _apply_ai_items(
-                        items_by_id={item.scene_id: item for item in batch.scenes},
+                        items_by_id=items_by_id,
                         target_scenes=scenes,
                         resolved_theme=resolved_theme,
                         theme_tokens=theme_tokens,
                         fallback_plans=fallback_plans,
                     )
-                    warnings = list(session.warnings)
+                    warnings = [*session.warnings, *pf_warnings]
                     eta_sec = eta_tracker.record_completion(len(scenes))
                     if progress_callback is not None:
                         progress_callback(len(scenes), len(scenes), eta_sec, None)
 
+                    model_label_raw = used_model or "unknown"
                     if matched_count == 0:
                         warnings.append(
-                            f"{provider_name} ({used_model}) omitted all matching scene_ids; used local keyword extraction fallback."
+                            f"{provider_name} ({model_label_raw}) omitted all matching scene_ids; used local keyword extraction fallback."
                         )
                         return StoryUnderstandingResult(
                             plans_by_scene_id=fallback_plans,
                             story_theme=resolved_theme,
                             story_engine="local_fallback",
-                            gemini_model=f"{provider_name}:{used_model}" if provider_name != "gemini" else used_model,
+                            gemini_model=(
+                                f"{provider_name}:{used_model}"
+                                if used_model and provider_name != "gemini"
+                                else used_model
+                            ),
                             warnings=list(dict.fromkeys(warnings)),
                         )
                     if missing_count > 0:
                         warnings.append(
-                            f"{provider_name} ({used_model}) omitted {missing_count} scene(s); local keyword extraction filled those scene(s)."
+                            f"{provider_name} ({model_label_raw}) omitted {missing_count} scene(s); local keyword extraction filled those scene(s)."
                         )
-                    model_label = used_model if provider_name == "gemini" else f"{provider_name}:{used_model}"
+                    model_label = (
+                        used_model
+                        if not used_model or provider_name == "gemini"
+                        else f"{provider_name}:{used_model}"
+                    )
                     return StoryUnderstandingResult(
                         plans_by_scene_id=resolved,
                         story_theme=resolved_theme,
@@ -998,20 +1125,32 @@ class StoryService:
                 context_before = scenes[first_idx - 1].spoken_line if first_idx > 0 else None
                 context_after = scenes[last_idx + 1].spoken_line if last_idx + 1 < len(scenes) else None
 
-                chunk_prompt = _build_story_chunk_prompt(
-                    resolved_theme,
-                    chunk,
-                    settings,
-                    context_before=context_before,
-                    context_after=context_after,
-                )
+                def _build_chunk_prompt_for_subset(
+                    subset: list[PacedScene],
+                    _is_retry: bool,
+                    captured_theme: Optional[str],
+                    *,
+                    ctx_before: Optional[str] = context_before,
+                    ctx_after: Optional[str] = context_after,
+                ) -> str:
+                    return _build_story_chunk_prompt(
+                        captured_theme or resolved_theme,
+                        subset,
+                        settings,
+                        context_before=ctx_before,
+                        context_after=ctx_after,
+                    )
+
                 try:
-                    batch, _slot_id, provider_name, used_model = await session.generate_json(
-                        prompt=chunk_prompt,
-                        response_model=StoryQueryBatch,
-                        system_instruction=(
-                            "Return valid JSON matching StoryQueryBatch with concrete 2-4 word visual queries for every scene_id in the batch."
-                        ),
+                    items_by_id, _ai_theme, provider_name, used_model, pf_warnings = (
+                        await _execute_batch_with_partial_failover(
+                            session=session,
+                            target_scenes=chunk,
+                            build_prompt_fn=_build_chunk_prompt_for_subset,
+                            system_instruction=(
+                                "Return valid JSON matching StoryQueryBatch with concrete 2-4 word visual queries for every scene_id in the batch."
+                            ),
+                        )
                     )
                 except PayloadTooLargeError as exc:
                     if len(chunk) > 1:
@@ -1072,10 +1211,11 @@ class StoryService:
                         )
                     break
 
+                chunk_warnings.extend(pf_warnings)
                 last_provider_name = provider_name
                 last_used_model = used_model
                 chunk_resolved, chunk_matched, chunk_missing = _apply_ai_items(
-                    items_by_id={item.scene_id: item for item in batch.scenes},
+                    items_by_id=items_by_id,
                     target_scenes=chunk,
                     resolved_theme=resolved_theme,
                     theme_tokens=theme_tokens,
@@ -1220,41 +1360,52 @@ class StoryService:
 
         while pending_chunks:
             chunk = pending_chunks.popleft()
-            payload_items = []
-            for sc in chunk:
-                pos = index_by_id.get(sc.id, sc.index)
-                prev_line = all_scenes[pos - 1].spoken_line if pos > 0 else ""
-                next_line = all_scenes[pos + 1].spoken_line if pos + 1 < len(all_scenes) else ""
-                payload_items.append(
-                    {
-                        "scene_id": sc.id,
-                        "prev_text": prev_line,
-                        "spoken_line": sc.spoken_line,
-                        "next_text": next_line,
-                        "previous_failed_query": (existing_queries or {}).get(sc.id, ""),
-                    }
+
+            def _build_reroll_prompt(
+                subset: list[PacedScene],
+                _is_retry: bool,
+                captured_theme: Optional[str],
+            ) -> str:
+                payload_items = []
+                for sc in subset:
+                    pos = index_by_id.get(sc.id, sc.index)
+                    prev_line = all_scenes[pos - 1].spoken_line if pos > 0 else ""
+                    next_line = all_scenes[pos + 1].spoken_line if pos + 1 < len(all_scenes) else ""
+                    payload_items.append(
+                        {
+                            "scene_id": sc.id,
+                            "prev_text": prev_line,
+                            "spoken_line": sc.spoken_line,
+                            "next_text": next_line,
+                            "previous_failed_query": (existing_queries or {}).get(sc.id, ""),
+                        }
+                    )
+                return (
+                    "You are an expert B-roll film director fixing flagged/low-confidence scenes for an existing video across any genre.\n"
+                    f"Global story_theme: {captured_theme or resolved_theme}\n"
+                    f"Target format: {settings.format}\n"
+                    "The previous_failed_query failed to find a strong visual match. Generate FRESH, concrete, stock-searchable alternatives:\n"
+                    "- primary_query (visual_query): a new 2 to 4 word concrete literal angle matching spoken_line.\n"
+                    "- metaphor_query: a vivid, stock-friendly 2 to 4 word conceptual/emotional metaphor.\n"
+                    "- broad_query (fallback_query): a 2 to 3 word high-inventory domain fallback.\n"
+                    "- Do NOT repeat previous_failed_query verbatim.\n\n"
+                    f"Scenes JSON:\n{json.dumps(payload_items, ensure_ascii=False)}"
                 )
-            reroll_prompt = (
-                "You are an expert B-roll film director fixing flagged/low-confidence scenes for an existing video across any genre.\n"
-                f"Global story_theme: {resolved_theme}\n"
-                f"Target format: {settings.format}\n"
-                "The previous_failed_query failed to find a strong visual match. Generate FRESH, concrete, stock-searchable alternatives:\n"
-                "- primary_query (visual_query): a new 2 to 4 word concrete literal angle matching spoken_line.\n"
-                "- metaphor_query: a vivid, stock-friendly 2 to 4 word conceptual/emotional metaphor.\n"
-                "- broad_query (fallback_query): a 2 to 3 word high-inventory domain fallback.\n"
-                "- Do NOT repeat previous_failed_query verbatim.\n\n"
-                f"Scenes JSON:\n{json.dumps(payload_items, ensure_ascii=False)}"
-            )
+
             try:
-                batch, _slot_id, provider_name, used_model = await session.generate_json(
-                    prompt=reroll_prompt,
-                    response_model=StoryQueryBatch,
-                    system_instruction="Return valid JSON matching StoryQueryBatch with fresh concrete & metaphorical B-roll queries.",
+                items_by_id, _ai_theme, provider_name, used_model, pf_warnings = (
+                    await _execute_batch_with_partial_failover(
+                        session=session,
+                        target_scenes=chunk,
+                        build_prompt_fn=_build_reroll_prompt,
+                        system_instruction="Return valid JSON matching StoryQueryBatch with fresh concrete & metaphorical B-roll queries.",
+                    )
                 )
+                session.warnings.extend(pf_warnings)
                 last_provider_name = provider_name
                 last_used_model = used_model
                 chunk_res, chunk_matched, _ = _apply_ai_items(
-                    items_by_id={item.scene_id: item for item in batch.scenes},
+                    items_by_id=items_by_id,
                     target_scenes=chunk,
                     resolved_theme=resolved_theme,
                     theme_tokens=theme_tokens,

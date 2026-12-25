@@ -354,6 +354,7 @@ def _build_video_command(
     fps: int,
     encoder: str,
     safe_single_thread: bool,
+    use_cuda_hwaccel: bool = False,
 ) -> list[str]:
     trim_start = choose_trim_start_sec(clip, scene_duration_sec)
     cmd = [
@@ -363,6 +364,8 @@ def _build_video_command(
         "-loglevel",
         "error",
     ]
+    if use_cuda_hwaccel and encoder == "h264_nvenc":
+        cmd.extend(["-hwaccel", "cuda"])
     if clip.duration_sec is not None and clip.duration_sec < scene_duration_sec:
         cmd.extend(["-stream_loop", "-1"])
     elif trim_start > 0.0:
@@ -590,71 +593,82 @@ async def render_scene_clip(
                 continue
 
             for encoder in encoder_session.candidates_for_clip():
-                cmd = (
-                    _build_image_command(
-                        ffmpeg_bin=ffmpeg_bin,
-                        input_path=effective_input,
-                        output_path=output_path,
-                        scene_duration_sec=scene.duration_sec,
-                        width=width,
-                        height=height,
-                        fps=fps,
-                        encoder=encoder,
-                        safe_single_thread=safe_single_thread,
-                        video_format=video_format,
-                    )
-                    if as_image
-                    else _build_video_command(
-                        ffmpeg_bin=ffmpeg_bin,
-                        input_path=effective_input,
-                        output_path=output_path,
-                        clip=clip,
-                        scene_duration_sec=scene.duration_sec,
-                        width=width,
-                        height=height,
-                        fps=fps,
-                        encoder=encoder,
-                        safe_single_thread=safe_single_thread,
-                    )
+                hwaccel_attempts = (
+                    (True, False)
+                    if (not as_image and encoder == "h264_nvenc")
+                    else (False,)
                 )
-                try:
-                    rc, _stdout, stderr = await _run_tracked_subprocess(
-                        cmd,
-                        low_priority=True,
-                        cancel_event=cancel_event,
-                        register_process=register_process,
-                    )
-                    if rc != 0:
-                        raise RuntimeError(stderr.strip() or f"FFmpeg exited with code {rc}")
-                    await validate_output_clip(
-                        ffprobe_bin,
-                        output_path,
-                        expected_width=width,
-                        expected_height=height,
-                        expected_duration_sec=scene.duration_sec,
-                    )
-                    if scene.selected_clip is None:
-                        warnings.append(
-                            f"{scene.id}: selected_clip was empty; rendered alternate {clip.id} instead."
+                for use_cuda_hwaccel in hwaccel_attempts:
+                    cmd = (
+                        _build_image_command(
+                            ffmpeg_bin=ffmpeg_bin,
+                            input_path=effective_input,
+                            output_path=output_path,
+                            scene_duration_sec=scene.duration_sec,
+                            width=width,
+                            height=height,
+                            fps=fps,
+                            encoder=encoder,
+                            safe_single_thread=safe_single_thread,
+                            video_format=video_format,
                         )
-                    return ClipRenderOutcome(
-                        scene_id=scene.id,
-                        output_path=output_path,
-                        used_black_filler=False,
-                        real_clip_rendered=True,
-                        encoder_used=encoder,
-                        warnings=warnings,
-                        used_clip=clip,
-                        downloaded_path=raw_download_path,
+                        if as_image
+                        else _build_video_command(
+                            ffmpeg_bin=ffmpeg_bin,
+                            input_path=effective_input,
+                            output_path=output_path,
+                            clip=clip,
+                            scene_duration_sec=scene.duration_sec,
+                            width=width,
+                            height=height,
+                            fps=fps,
+                            encoder=encoder,
+                            safe_single_thread=safe_single_thread,
+                            use_cuda_hwaccel=use_cuda_hwaccel,
+                        )
                     )
-                except ExportCancelledError:
-                    raise
-                except Exception as exc:
-                    encoder_session.record_failure(encoder)
-                    warnings.append(
-                        f"{scene.id}: encoder '{encoder}' failed for {clip.id} ({attempt_label}): {exc}"
-                    )
-                    output_path.unlink(missing_ok=True)
+                    try:
+                        rc, _stdout, stderr = await _run_tracked_subprocess(
+                            cmd,
+                            low_priority=True,
+                            cancel_event=cancel_event,
+                            register_process=register_process,
+                        )
+                        if rc != 0:
+                            raise RuntimeError(stderr.strip() or f"FFmpeg exited with code {rc}")
+                        await validate_output_clip(
+                            ffprobe_bin,
+                            output_path,
+                            expected_width=width,
+                            expected_height=height,
+                            expected_duration_sec=scene.duration_sec,
+                        )
+                        if scene.selected_clip is None:
+                            warnings.append(
+                                f"{scene.id}: selected_clip was empty; rendered alternate {clip.id} instead."
+                            )
+                        return ClipRenderOutcome(
+                            scene_id=scene.id,
+                            output_path=output_path,
+                            used_black_filler=False,
+                            real_clip_rendered=True,
+                            encoder_used=encoder,
+                            warnings=warnings,
+                            used_clip=clip,
+                            downloaded_path=raw_download_path,
+                        )
+                    except ExportCancelledError:
+                        raise
+                    except Exception as exc:
+                        output_path.unlink(missing_ok=True)
+                        if use_cuda_hwaccel:
+                            # Do not burn an encoder strike when NVDEC (-hwaccel cuda) rejects an input stream.
+                            continue
+                        encoder_session.record_failure(encoder)
+                        warnings.append(
+                            f"{scene.id}: encoder '{encoder}' failed for {clip.id} ({attempt_label}): {exc}"
+                        )
+                        break
 
     # Render black filler fallback only after primary clip, HD thumbnail, and alternates fail.
     last_filler_error: Optional[str] = None

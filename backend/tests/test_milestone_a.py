@@ -188,7 +188,7 @@ def test_settings_migration_test_ai_endpoint_and_diagnostics_scrubbing(
         test_ok = client.post("/api/settings/test-ai/groq", json={})
         assert test_ok.status_code == 200
         assert test_ok.json()["ok"] is True
-        assert test_ok.json()["model"] == "openai/gpt-oss-20b"
+        assert test_ok.json()["model"] == "llama-3.3-70b-versatile"
         assert raw_groq not in test_ok.text
 
         # Test failing check on openrouter scrubs unsaved submitted secret too!
@@ -280,9 +280,9 @@ async def test_llm_router_failover_groq_discovery_and_vision_skip_without_cooldo
             return httpx.Response(500, json={"error": "upstream outage"})
         if request.url.host == "api.groq.com" and request.url.path == "/openai/v1/chat/completions":
             body = json.loads(request.content.decode("utf-8"))
-            if body["model"] == "openai/gpt-oss-20b":
-                return httpx.Response(404, json={"error": "model_not_found"})
             if body["model"] == "llama-3.3-70b-versatile":
+                return httpx.Response(404, json={"error": "model_not_found"})
+            if body["model"] == "llama-3.1-8b-instant":
                 return httpx.Response(
                     200,
                     json={"choices": [{"message": {"content": '{"answer": "groq_fallback_ok"}'}}]},
@@ -290,7 +290,13 @@ async def test_llm_router_failover_groq_discovery_and_vision_skip_without_cooldo
         if request.url.host == "api.groq.com" and request.url.path == "/openai/v1/models":
             return httpx.Response(
                 200,
-                json={"data": [{"id": "whisper-large-v3"}, {"id": "llama-3.3-70b-versatile"}]},
+                json={
+                    "data": [
+                        {"id": "allam-2-7b"},
+                        {"id": "whisper-large-v3"},
+                        {"id": "llama-3.1-8b-instant"},
+                    ]
+                },
             )
         if request.url.host == "127.0.0.1" and request.url.path == "/api/tags":
             return httpx.Response(200, json={"models": [{"name": "llama3.2:latest"}]})
@@ -325,7 +331,7 @@ async def test_llm_router_failover_groq_discovery_and_vision_skip_without_cooldo
         assert parsed.answer == "groq_fallback_ok"
         assert slot_id == "groq"
         assert provider == "groq"
-        assert used_model == "llama-3.3-70b-versatile"
+        assert used_model == "llama-3.1-8b-instant"
         assert {"gemini_1", "gemini_2", "openrouter"} <= set(session_a.cooled_down_slots.keys())
 
         # Part B: Capability-aware vision routing skips Groq text-only WITHOUT putting Groq into cooldown!

@@ -175,7 +175,7 @@ def _extract_json_payload(raw_text: str) -> Any:
 def slot_supports_vision(slot: StoredAIProviderSlot, resolved_model: Optional[str] = None) -> bool:
     """Return True when the slot/model can handle multimodal image prompts.
 
-    Text-only providers such as Groq (`openai/gpt-oss-20b`) return False so
+    Text-only providers such as Groq (`llama-3.3-70b-versatile`) return False so
     vision verification skips them without placing them into cooldown for text.
     """
     if slot.provider == "gemini":
@@ -305,6 +305,19 @@ class LLMRouterSession:
         )
         if warning not in self.warnings:
             self.warnings.append(warning)
+
+    def mark_slot_cooldown_by_id(
+        self,
+        slot_id: str,
+        reason: str,
+        *,
+        duration_sec: Optional[float] = None,
+    ) -> None:
+        """Cool down a slot looked up by ID (used when a slot returns a degraded partial batch)."""
+        for slot in self.settings.sorted_ai_slots():
+            if slot.id == slot_id:
+                self.mark_cooldown(slot, reason, duration_sec=duration_sec)
+                return
 
     async def _sleep_with_hooks(self, delay: float, reason: str) -> None:
         if delay <= 0.0:
@@ -637,14 +650,28 @@ class LLMRouter:
             lowered = model_id.lower()
             if not model_id or model_id == exclude_model:
                 continue
-            if any(skip in lowered for skip in ("whisper", "distil-whisper", "tts", "guard", "safeguard")):
+            if any(
+                skip in lowered
+                for skip in (
+                    "whisper",
+                    "distil-whisper",
+                    "tts",
+                    "guard",
+                    "safeguard",
+                    "prompt-guard",
+                    "allam",
+                    "playai",
+                    "orpheus",
+                    "compound-beta",
+                )
+            ):
                 continue
             candidates.append(model_id)
 
         if not candidates:
             raise RuntimeError("Groq /openai/v1/models returned no compatible chat models.")
-        # Prefer gpt-oss / llama / qwen text instruct models deterministically.
-        for preferred in ("openai/gpt-oss-20b", "llama-3.3-70b-versatile", "llama-3.1-8b-instant"):
+        # Prefer llama-3.3-70b-versatile, then llama-3.1-8b-instant, then gpt-oss instruct models.
+        for preferred in ("llama-3.3-70b-versatile", "llama-3.1-8b-instant", "openai/gpt-oss-20b"):
             if preferred in candidates:
                 return preferred
         return sorted(candidates)[0]

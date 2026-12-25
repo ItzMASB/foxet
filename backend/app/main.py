@@ -136,6 +136,20 @@ def create_app(
         except Exception as exc:
             logger.debug("Media library startup sync skipped: %s", exc)
         log_handler = configure_rotating_logging(resolved_config, settings_store)
+        reconciled_jobs = await asyncio.to_thread(project_store.reconcile_stale_jobs)
+        if reconciled_jobs:
+            logger.warning(
+                "Recovered %d stale job(s) on startup: %s",
+                len(reconciled_jobs),
+                ", ".join(job.job_id for job in reconciled_jobs),
+            )
+        reconciled_exports = await asyncio.to_thread(project_store.reconcile_stale_exports)
+        if reconciled_exports:
+            logger.warning(
+                "Recovered %d stale export(s) on startup: %s",
+                len(reconciled_exports),
+                ", ".join(exp.export_id for exp in reconciled_exports),
+            )
         logger.info(
             "Foxet backend v%s starting on %s:%s",
             FOXET_VERSION,
